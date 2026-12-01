@@ -19,7 +19,7 @@ from rich.table import Table
 
 console = Console()
 
-APP_VERSION = "v0.5.0"
+APP_VERSION = "v0.6.0"
 GITHUB_REPO = "dntjr0919/travel_worker"
 BASE_DIR = (
     Path(sys.executable).parent
@@ -65,24 +65,27 @@ def read_from_clipboard() -> str:
         return ""
 
 
-def clean_and_import_clipboard_json(client: httpx.Client, base_url: str, trip: dict) -> None:
-    raw = read_from_clipboard()
-    if not raw.strip():
-        console.print("[yellow]! 클립보드가 비어 있습니다. 외부 LLM의 응답을 먼저 복사(Ctrl+C)하세요.[/yellow]")
+def parse_and_import_llm_text(client: httpx.Client, base_url: str, trip: dict, raw: str) -> None:
+    """외부 LLM의 원본 텍스트(자동 추출 또는 클립보드)를 정화하여 미리보기 테이블 출력 및 선택 등록한다."""
+    if not raw or not raw.strip():
+        console.print("[yellow]! 처리할 응답 텍스트가 비어 있습니다.[/yellow]")
         return
 
-    # 1. 마크다운 백슬래시 이스케이프(\_, \[, \], \{, \}, \~ 등) 및 인용 각주 제거
     cleaned = re.sub(r"\\([_\[\]{}~\-+*#!.])", r"\1", raw)
     cleaned = re.sub(r"```(?:json)?\s*|\s*```", "", cleaned, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r"([\}\]])\s*(?:\[\d+\])+", r"\1", cleaned)
 
-    # 2. JSON 객체 구간만 추출
-    start, end = cleaned.find("{"), cleaned.rfind("}")
+    ver_idx = cleaned.rfind('{"version"')
+    if ver_idx == -1:
+        ver_idx = cleaned.find("{")
+    start, end = ver_idx, cleaned.rfind("}")
     if start == -1 or end == -1 or end <= start:
-        console.print("[red]! 클립보드 내용에서 JSON 객체({ ... })를 찾지 못했습니다.[/red]")
+        console.print("[red]! 응답 내용에서 JSON 객체({ ... })를 찾지 못했습니다.[/red]")
         return
 
     json_str = cleaned[start : end + 1]
+    json_str = json_str.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    json_str = re.sub(r"[\x00-\x1f\x7f]", " ", json_str)
     try:
         parsed = json.loads(json_str)
     except json.JSONDecodeError as exc:
@@ -94,8 +97,7 @@ def clean_and_import_clipboard_json(client: httpx.Client, base_url: str, trip: d
         console.print("[yellow]! 등록할 일정(items)이 비어 있습니다.[/yellow]")
         return
 
-    # 3. 미리보기 테이블 출력
-    table = Table(title=f"클립보드 일정 미리보기 ({len(items)}건)", expand=True)
+    table = Table(title=f"AI 생성 일정 미리보기 ({len(items)}건)", expand=True)
     table.add_column("No", justify="right", width=3)
     table.add_column("날짜", width=10)
     table.add_column("시간", width=11)
@@ -124,7 +126,6 @@ def clean_and_import_clipboard_json(client: httpx.Client, base_url: str, trip: d
 
     console.print(table)
 
-    # 4. 개별 항목 체크박스 선택
     selected_indices = questionary.checkbox(
         "서버에 등록할 일정을 선택하세요 (스페이스바 선택/해제, 엔터 확정):",
         choices=choices,
@@ -134,7 +135,6 @@ def clean_and_import_clipboard_json(client: httpx.Client, base_url: str, trip: d
         console.print("[dim]일정 등록을 취소했습니다.[/dim]")
         return
 
-    # 5. 선택한 인덱스만 서버로 전송
     res = client.post(
         f"{base_url}/api/trips/{trip['id']}/external-llm-itinerary/import",
         json={
@@ -153,6 +153,117 @@ def clean_and_import_clipboard_json(client: httpx.Client, base_url: str, trip: d
         )
     else:
         console.print(f"[red]! 서버 등록 실패 ({res.status_code}):[/red] {res.text}")
+
+
+def clean_and_import_clipboard_json(client: httpx.Client, base_url: str, trip: dict) -> None:
+    raw = read_from_clipboard()
+    if not raw.strip():
+        console.print("[yellow]! 클립보드가 비어 있습니다. 외부 LLM의 응답을 먼저 복사(Ctrl+C)하세요.[/yellow]")
+        return
+    parse_and_import_llm_text(client, base_url, trip, raw)
+
+
+def build_llm_prompt_text(client: httpx.Client, base_url: str, trip: dict) -> str | None:
+    res = client.get(f"{base_url}/api/trips/{trip['id']}/place-candidates")
+    if res.status_code != 200:
+        console.print("[red]장소 후보 목록을 불러오지 못했습니다.[/red]")
+        return None
+
+    candidates = res.json()
+    if not candidates:
+        console.print("[yellow]저장된 장소 후보가 없습니다. 먼저 수집해서 후보를 올려주세요.[/yellow]")
+        return None
+
+    extra_req = questionary.text(
+        "외부 LLM에 추가할 데이트/여행 조건 (없으면 엔터):",
+        default="동선이 겹치지 않게 점심 -> 디저트 카페 -> 산책/놀거리 -> 저녁 순으로 짜주고, 휴무일 경고가 있는 곳은 피해줘.",
+    ).ask()
+
+    candidate_lines = []
+    for idx, c in enumerate(candidates, 1):
+        coord = f"({c['latitude']}, {c['longitude']})" if c.get("latitude") and c.get("longitude") else "좌표없음"
+        memo_flat = (c.get("memo") or "").replace("\n", " | ")
+        url = c.get("map_url") or ""
+        candidate_lines.append(
+            f"{idx}. {c['name']} | 카테고리: {c.get('category') or '기타'} | 주소: {c.get('address') or '-'} | 좌표: {coord} | 지도URL: {url} | 상세정보: {memo_flat}"
+        )
+
+    return "\n".join(
+        [
+            "아래 [저장된 장소 후보 목록]의 실제 위치 좌표와 영업시간·휴무일 정보를 우선 활용하여 최적의 데이트·여행 일정 JSON을 만들어 주세요.",
+            f"여행 정보: 제목='{trip['title']}', 목적지='{trip.get('destination') or ''}', 기간='{trip['start_date']} ~ {trip['end_date']}'",
+            f"추가 요청사항: {extra_req or '없음'}",
+            "",
+            "[저장된 장소 후보 목록]",
+            *candidate_lines,
+            "",
+            "출력 규칙:",
+            '- 설명이나 마크다운 코드 펜스 없이 {"version":1,"items":[...]} 형태의 순수 JSON 객체 하나만 출력하세요.',
+            '- 각 항목은 date(YYYY-MM-DD), start_time(HH:MM), end_time(HH:MM), title(1~120자), memo(이동 팁/추천 메뉴 등), place_name(후보 상호명 그대로), place_url(후보의 지도URL 또는 빈 문자열) 키만 사용하세요.',
+            "- 답변에 출처 각주 번호를 절대 넣지 마세요.",
+        ]
+    )
+
+
+def generate_and_copy_llm_prompt(client: httpx.Client, base_url: str, trip: dict) -> None:
+    prompt = build_llm_prompt_text(client, base_url, trip)
+    if not prompt:
+        return
+    if copy_to_clipboard(prompt):
+        console.print(
+            Panel(
+                "[bold green]✓ 코스 생성 프롬프트를 클립보드에 복사했습니다![/bold green]\n"
+                "원하는 웹 LLM에 붙여넣기(Ctrl+V) 후 답변을 복사해 다음 메뉴로 등록하세요.",
+                title="프롬프트 복사 완료",
+            )
+        )
+    else:
+        console.print(prompt)
+
+
+def auto_run_web_llm_itinerary(client: httpx.Client, base_url: str, trip: dict, scrapers_mod) -> None:
+    prompt = build_llm_prompt_text(client, base_url, trip)
+    if not prompt:
+        return
+
+    presets = scrapers_mod.WEB_LLM_PRESETS
+    llm_key = questionary.select(
+        "자동 질의할 웹 LLM 플랫폼을 선택하세요 (최초 1회 로그인 시 세션 유지):",
+        choices=[
+            questionary.Choice("1. Perplexity (비로그인/로그인 모두 빠름)", value="perplexity"),
+            questionary.Choice("2. ChatGPT", value="chatgpt"),
+            questionary.Choice("3. Google Gemini", value="gemini"),
+            questionary.Choice("4. Claude", value="claude"),
+            questionary.Choice("5. Grok", value="grok"),
+            questionary.Choice("6. Custom URL 직접 입력", value="custom"),
+        ],
+    ).ask()
+
+    if not llm_key:
+        return
+
+    if llm_key == "custom":
+        target_url = questionary.text("웹 LLM 주소를 입력하세요 (https:// 포함):").ask()
+        if not target_url or not target_url.strip().startswith("http"):
+            console.print("[red]! 올바른 URL을 입력해야 합니다.[/red]")
+            return
+        target_url = target_url.strip()
+    else:
+        _, target_url = presets[llm_key]
+
+    profile_dir = str(BASE_DIR / ".llm_browser_profile")
+    try:
+        raw_response = asyncio.run(
+            scrapers_mod.ask_web_llm_for_itinerary(
+                prompt=prompt,
+                target_url=target_url,
+                profile_dir=profile_dir,
+            )
+        )
+        parse_and_import_llm_text(client, base_url, trip, raw_response)
+    except Exception as exc:
+        console.print(f"[red]! 웹 LLM 자동 실행 중 오류 ({exc})[/red]")
+        console.print("[dim]참고: 브라우저에서 답변이 생성되었다면 직접 복사(Ctrl+C) 후 7번 메뉴로 바로 등록할 수 있습니다.[/dim]")
 
 def build_route_itinerary_from_candidates(
     client: httpx.Client,
@@ -680,18 +791,19 @@ def main() -> None:
                 "2. 단일 키워드 직접 검색 수집 + 딥 스크래핑",
                 "3. 네이버 블로그 '내돈내산' 고빈도 핫플 역추적 수집",
                 "4. 저장된 후보로 다중 수단(도보·대중교통·차량) 길찾기 일정 자동 생성",
-                "5. 저장된 후보들로 외부 LLM 코스 프롬프트 생성 및 클립보드 복사",
-                "6. 클립보드 외부 LLM JSON 정화 및 서버 일정 바로 등록",
-                "7. 계정 변경 / 로그아웃",
-                "8. 종료",
+                "5. 🤖 원클릭 AI 일정 자동 생성 (Claude·Gemini·ChatGPT·Perplexity·Grok·Custom)",
+                "6. 저장된 후보들로 외부 LLM 프롬프트만 클립보드 복사",
+                "7. 클립보드 외부 LLM JSON 정화 및 서버 일정 바로 등록",
+                "8. 계정 변경 / 로그아웃",
+                "9. 종료",
             ],
         ).ask()
 
-        if not action or action.startswith("8"):
+        if not action or action.startswith("9"):
             console.print("[dim]워커를 종료합니다.[/dim]")
             break
 
-        if action.startswith("7"):
+        if action.startswith("8"):
             cfg["session_cookie"] = ""
             save_config(cfg)
             client, user = create_authenticated_client(cfg)
@@ -702,19 +814,26 @@ def main() -> None:
         if not trip:
             continue
 
-        if action.startswith("5"):
+        if action.startswith("6"):
             generate_and_copy_llm_prompt(client, base_url, trip)
             continue
 
-        if action.startswith("6"):
+        if action.startswith("7"):
             clean_and_import_clipboard_json(client, base_url, trip)
             continue
+
+        scrapers_mod = load_scrapers_module()
 
         scrapers_mod = load_scrapers_module()
 
         if action.startswith("4"):
             build_route_itinerary_from_candidates(client, base_url, trip, scrapers_mod)
             continue
+
+        if action.startswith("5"):
+            auto_run_web_llm_itinerary(client, base_url, trip, scrapers_mod)
+            continue
+
         is_domestic = (trip.get("timezone") or "Asia/Seoul") == "Asia/Seoul"
         default_region = trip.get("destination") or ("불당동" if is_domestic else "오사카")
         trip_dates = (trip.get("start_date"), trip.get("end_date"))

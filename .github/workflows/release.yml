@@ -32,14 +32,17 @@ jobs:
           $tag = "${{ github.ref_name }}"
           (Get-Content worker_cli.py -Raw -Encoding UTF8) -replace 'APP_VERSION = "[^"]+"', "APP_VERSION = `"$tag`"" | Set-Content worker_cli.py -Encoding UTF8
 
-      - name: Build .exe with PyInstaller (--onedir, exclude scrapers)
+      - name: Build .exe with PyInstaller (--onedir, slim)
         shell: pwsh
         run: |
           $env:PLAYWRIGHT_BROWSERS_PATH = "0"
           pyinstaller --noconfirm --onedir --console --name travel_worker `
             --exclude-module scrapers `
+            --exclude-module tkinter `
+            --exclude-module unittest `
+            --exclude-module pydoc `
+            --exclude-module email.test `
             --hidden-import playwright.async_api `
-            --collect-data playwright `
             worker_cli.py
           Copy-Item .\scrapers.py .\dist\travel_worker\scrapers.py
 

@@ -972,6 +972,203 @@ async def calculate_mixed_routes(
         await browser.close()
     return legs
 
+WEB_LLM_PRESETS = {
+    "perplexity": ("Perplexity (임시)", "https://" + ".".join(["www", "perplexity", "ai"]) + "/?incognito=true"),
+    "chatgpt": ("ChatGPT (임시)", "https://" + ".".join(["chatgpt", "com"]) + "/?temporary-chat=true"),
+    "gemini": ("Google Gemini (임시)", "https://" + ".".join(["gemini", "google", "com"]) + "/app"),
+    "claude": ("Claude (임시)", "https://" + ".".join(["claude", "ai"]) + "/new"),
+    "grok": ("Grok (임시)", "https://" + ".".join(["grok", "com"])),
+}
+
+
+async def launch_persistent_llm_context(playwright, profile_dir: str):
+    """로그인 세션이 유지되는 영구 브라우저 프로필로 Chrome 또는 Edge를 실행한다."""
+    for channel in ("chrome", "msedge"):
+        try:
+            console.print(f"[dim]영구 프로필 브라우저 실행 시도: {channel}...[/dim]")
+            return await playwright.chromium.launch_persistent_context(
+                user_data_dir=profile_dir,
+                channel=channel,
+                headless=False,
+                viewport={"width": 1280, "height": 900},
+                locale="ko-KR",
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+        except Exception:
+            continue
+    raise RuntimeError("실행 가능한 Chrome 또는 Microsoft Edge 브라우저를 찾을 수 없습니다.")
+
+
+async def ask_web_llm_for_itinerary(
+    *,
+    prompt: str,
+    target_url: str,
+    profile_dir: str,
+    max_wait_sec: int = 90,
+) -> str:
+    """웹 LLM 페이지를 열어 프롬프트를 자동 전송하고, 생성된 JSON 응답 문자열을 추출한다."""
+    async with async_playwright() as p:
+        context = await launch_persistent_llm_context(p, profile_dir)
+        page = context.pages[0] if context.pages else await context.new_page()
+
+        try:
+            await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(2000)
+
+            # Claude / Gemini / Grok 임시채팅 버튼이 화면에 있으면 자동 클릭 (실패 시 무시하고 진행)
+            try:
+                temp_btn = page.locator(
+                    'button[aria-label*="임시"], button[aria-label*="Temporary"], '
+                    'button[aria-label*="Private"], button[aria-label*="Incognito"], '
+                    'button:has-text("임시 채팅"), button:has-text("Temporary chat")'
+                ).first
+                if await temp_btn.count() > 0 and await temp_btn.is_visible():
+                    await temp_btn.click(timeout=1500)
+                    await page.wait_for_timeout(800)
+            except Exception:
+                pass
+
+
+            def find_visible_box_js():
+                return """() => {
+                    const selectors = [
+                        'textarea[placeholder*="Ask"]',
+                        'textarea[placeholder*="무엇이든"]',
+                        'textarea[placeholder*="메시지"]',
+                        'textarea[placeholder*="Message"]',
+                        'div[contenteditable="true"][role="textbox"]',
+                        'div[contenteditable="true"].ProseMirror',
+                        'div[contenteditable="true"]',
+                        'textarea'
+                    ];
+                    for (const sel of selectors) {
+                        const el = document.querySelector(sel);
+                        if (el && el.offsetParent !== null) return true;
+                    }
+                    return false;
+                }"""
+
+            # 1. 입력창 확인 (없으면 사용자가 브라우저에서 로그인 완료 후 엔터를 누를 때까지 무기한 대기)
+            has_box = await page.evaluate(find_visible_box_js())
+            if not has_box:
+                console.print(
+                    Panel(
+                        "[bold yellow]브라우저 창에서 로그인(또는 보안 인증)을 먼저 완료해 주세요.[/bold yellow]\n"
+                        "채팅 입력창이 화면에 보이면 아래에서 엔터 키를 눌러 계속 진행합니다.",
+                        title="로그인 대기",
+                        border_style="yellow",
+                    )
+                )
+                await asyncio.to_thread(input, "로그인 완료 후 [Enter] 키를 누르세요... ")
+                await page.wait_for_timeout(1500)
+
+            target_box = None
+            for sel in [
+                'textarea[placeholder*="Ask"]',
+                'textarea[placeholder*="무엇이든"]',
+                'textarea[placeholder*="메시지"]',
+                'textarea[placeholder*="Message"]',
+                'div[contenteditable="true"][role="textbox"]',
+                'div[contenteditable="true"].ProseMirror',
+                'div[contenteditable="true"]',
+                "textarea",
+            ]:
+                loc = page.locator(sel).first
+                if await loc.count() > 0 and await loc.is_visible():
+                    target_box = loc
+                    break
+
+            if not target_box:
+                raise RuntimeError("웹 LLM 입력창을 찾지 못했습니다. 로그인 상태를 확인해 주세요.")
+
+            # 2. 입력창 포커스 후 프롬프트 삽입 및 전송
+            await target_box.click()
+            await page.wait_for_timeout(400)
+            try:
+                await target_box.fill(prompt)
+            except Exception:
+                await page.keyboard.insert_text(prompt)
+
+            await page.wait_for_timeout(600)
+            await page.keyboard.press("Enter")
+            console.print("[cyan]▶ 프롬프트 전송 완료! AI가 일정 JSON을 생성할 때까지 대기 중...[/cyan]")
+
+            # 3. 응답 스트리밍 완료 감지 및 복사 버튼 활용 추출
+            last_candidate = ""
+            stable_ticks = 0
+            extracted_json = ""
+
+            for _ in range(max_wait_sec):
+                await page.wait_for_timeout(1000)
+
+                payload = await page.evaluate(
+                    """() => {
+                        const isGenerating = Boolean(
+                            document.querySelector('button[aria-label*="Stop"], button[aria-label*="중지"], button[data-testid*="stop"]')
+                        );
+                        const codeBlocks = Array.from(document.querySelectorAll('pre code, pre'))
+                            .map(el => (el.innerText || '').trim())
+                            .filter(t => t.includes('"items"'));
+                        const text = codeBlocks.length > 0
+                            ? codeBlocks[codeBlocks.length - 1]
+                            : (document.body.innerText || '');
+                        return { isGenerating, text };
+                    }"""
+                )
+
+                if payload.get("isGenerating"):
+                    stable_ticks = 0
+                    continue
+
+                raw_text = payload.get("text") or ""
+                # 따옴표 종류에 무관하게 마지막 "items" 키가 포함된 JSON 객체 시작/끝 위치를 직접 탐색
+                norm_raw = raw_text.replace("“", '"').replace("”", '"')
+                items_pos = norm_raw.rfind('"items"')
+                current = ""
+                if items_pos != -1:
+                    start_idx = norm_raw.rfind("{", 0, items_pos)
+                    end_idx = norm_raw.rfind("}")
+                    if start_idx != -1 and end_idx > start_idx:
+                        current = norm_raw[start_idx : end_idx + 1]
+
+                # 중괄호('{', '}')와 대괄호('[', ']') 개수가 완전히 닫혔는지 검증
+                if (
+                    current
+                    and len(current) > 100
+                    and current.count("{") == current.count("}")
+                    and current.count("[") == current.count("]")
+                ):
+                    if current == last_candidate:
+                        stable_ticks += 1
+                        if stable_ticks >= 3:
+                            extracted_json = current
+                            break
+                    else:
+                        last_candidate = current
+                        stable_ticks = 0
+
+            # 화면에 '복사' 버튼이 있으면 마지막 복사 버튼을 눌러 클립보드에서 줄바꿈 없는 원본을 우선 획득
+            try:
+                copy_btns = page.locator(
+                    'button[aria-label*="Copy"], button[aria-label*="복사"], button[data-testid*="copy"]'
+                )
+                cnt = await copy_btns.count()
+                if cnt > 0:
+                    await copy_btns.nth(cnt - 1).click(timeout=2000)
+                    await page.wait_for_timeout(400)
+                    clip_text = await page.evaluate("() => navigator.clipboard.readText().catch(() => '')")
+                    if clip_text and '"items"' in clip_text and "{" in clip_text:
+                        extracted_json = clip_text
+            except Exception:
+                pass
+
+            if not extracted_json and last_candidate:
+                extracted_json = last_candidate
+
+            return extracted_json
+        finally:
+            await context.close()
+
 
 if __name__ == "__main__":
     console.print("[green]✓ scrapers.py 딥 스크래핑 버전 문법 정상![/green]")
