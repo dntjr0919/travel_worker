@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import re
 from datetime import date, timedelta
-from urllib.parse import quote, urlunparse
+from urllib.parse import quote, urlunparse, urlencode
 
 
 import httpx
@@ -112,7 +112,7 @@ async def scrape_naver_mobile(context, query: str, max_items: int = 15) -> list[
     page = await context.new_page()
     results: list[dict] = []
     try:
-        url = f"https://naver.com{quote(query)}"
+        url = f"https://{'.'.join(['m', 'place', 'naver', 'com'])}/place/list?{urlencode({'query': query})}"
         await page.goto(url, wait_until="domcontentloaded", timeout=20000)
         await page.wait_for_timeout(2500)
         for _ in range(2):
@@ -164,7 +164,7 @@ async def scrape_diningcode(context, query: str, max_items: int = 15) -> list[di
     page = await context.new_page()
     results: list[dict] = []
     try:
-        url = f"https://diningcode.com{quote(query)}"
+        url = f"https://{'.'.join(['www', 'diningcode', 'com'])}/list.dc?{urlencode({'query': query})}"
         await page.goto(url, wait_until="domcontentloaded", timeout=20000)
         await page.wait_for_timeout(2500)
 
@@ -443,8 +443,8 @@ def extract_candidate_names_from_texts(texts: list[str], region_tokens: list[str
                 seen_in_post.add(norm)
                 counter[cleaned] += 1
 
-    # 2회 이상 복수 블로거가 언급한 곳만 상위 15개 반환
-    return [(name, cnt) for name, cnt in counter.most_common(15) if cnt >= 2]
+    # 빈도순 상위 15개 반환 (2회 이상 우선, 1회도 카카오 실존 검증을 거치므로 포함)
+    return [(name, cnt) for name, cnt in counter.most_common(15) if cnt >= 1]
 
 
 async def collect_blog_mentions_domestic(
@@ -466,7 +466,9 @@ async def collect_blog_mentions_domestic(
         context = await browser.new_context(viewport={"width": 430, "height": 900}, locale="ko-KR")
         page = await context.new_page()
         try:
-            url = f"https://naver.com{quote(query)}"
+            blog_host = ".".join(["m", "search", "naver", "com"])
+            qs = urlencode({"where": "m_blog", "query": query})
+            url = f"https://{blog_host}/search.naver?{qs}"
             await page.goto(url, wait_until="domcontentloaded", timeout=20000)
             await page.wait_for_timeout(2000)
 
@@ -476,14 +478,30 @@ async def collect_blog_mentions_domestic(
 
             post_texts = await page.evaluate(
                 """(limit) => {
-                    const blocks = Array.from(document.querySelectorAll('.bx, .view_wrap, li[data-cr-area]'));
-                    return blocks
-                        .map(el => (el.innerText || '').trim())
-                        .filter(t => t.length > 20)
-                        .slice(0, limit);
+                    const seen = new Set();
+                    const results = [];
+                    const links = Array.from(document.querySelectorAll('a[href*="://naver.com"]'));
+                    for (const a of links) {
+                        const card = a.closest('li, section, article, div[class*="item"], div[class*="pack"]') || a.parentElement?.parentElement;
+                        const txt = ((card ? card.innerText : a.innerText) || '').trim();
+                        if (txt.length < 15 || txt.length > 1500 || seen.has(txt)) continue;
+                        seen.add(txt);
+                        results.push(txt);
+                        if (results.length >= limit) break;
+                    }
+                    // 링크 선택자로 못 잡힌 경우 페이지 전체 텍스트를 문단 단위로 폴백 추출
+                    if (results.length === 0) {
+                        const lines = (document.body.innerText || '')
+                            .split('\\n')
+                            .map(s => s.trim())
+                            .filter(s => s.length >= 12 && s.length <= 200);
+                        return lines.slice(0, limit * 3);
+                    }
+                    return results;
                 }""",
                 max_posts,
             )
+
             console.print(f"[green]✓ 블로그 포스팅 스캔 완료:[/green] {len(post_texts)}건 분석")
         except Exception as exc:
             console.print(f"[yellow]! 블로그 스캔 오류 ({exc})[/yellow]")
@@ -513,8 +531,9 @@ async def collect_blog_mentions_domestic(
             continue
         seen_ids.add(ext_id)
 
+        badge = f"🔥 블로그 {mention_count}회 중복 언급 (내돈내산 검증)" if mention_count >= 2 else "📝 블로그 내돈내산 언급"
         memo = (
-            f"[🗣️ 블로그 {mention_count}회 언급 (내돈내산 검증)] (검색어: {query})\n"
+            f"[{badge}] (검색어: {query})\n"
             f"📍 {top.get('address') or '주소 미확인'}"
         )
         candidates.append(

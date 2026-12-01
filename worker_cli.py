@@ -594,17 +594,23 @@ def preview_and_upload(
         return
 
     trip_id = trip["id"]
-    table = Table(title=f"딥 스크래핑 정제 결과 ({len(candidates)}건)")
+    table = Table(title=f"딥 스크래핑 정제 결과 ({len(candidates)}건)", expand=True)
     table.add_column("번호", justify="right", width=4)
-    table.add_column("장소명", style="bold", width=20)
+    table.add_column("장소명", style="bold", ratio=2)
     table.add_column("카테고리", width=10)
-    table.add_column("좌표", justify="center", width=5)
-    table.add_column("영업시간·휴무일·평점 요약")
+    table.add_column("영업시간·휴무일·평점 요약", ratio=3)
+    table.add_column("바로보기", justify="center", width=11)
 
     for idx, c in enumerate(candidates, 1):
-        coord_ok = "O" if (c.get("latitude") and c.get("longitude")) else "X"
         first_memo = (c.get("memo") or "").replace("\n", " | ")[:75]
-        table.add_row(str(idx), c["name"], c.get("category") or "-", coord_ok, first_memo)
+        link_parts = []
+        if c.get("map_url"):
+            link_parts.append(f"[bold cyan][link={c['map_url']}]지도[/link][/bold cyan]")
+        if c.get("source_url"):
+            link_parts.append(f"[bold green][link={c['source_url']}]상세[/link][/bold green]")
+        link_cell = " · ".join(link_parts) if link_parts else "-"
+
+        table.add_row(str(idx), c["name"], c.get("category") or "-", first_memo, link_cell)
 
     console.print(table)
 
@@ -681,7 +687,6 @@ def main() -> None:
             ],
         ).ask()
 
-
         if not action or action.startswith("8"):
             console.print("[dim]워커를 종료합니다.[/dim]")
             break
@@ -697,10 +702,6 @@ def main() -> None:
         if not trip:
             continue
 
-        if action.startswith("4"):
-            build_route_itinerary_from_candidates(client, base_url, trip, scrapers)
-            continue
-
         if action.startswith("5"):
             generate_and_copy_llm_prompt(client, base_url, trip)
             continue
@@ -709,12 +710,33 @@ def main() -> None:
             clean_and_import_clipboard_json(client, base_url, trip)
             continue
 
-        if action.startswith("1"):
-            region = questionary.text("데이트 지역명 입력 (예: 불당동, 성성동, 성수동):", default=default_region).ask()
+        scrapers_mod = load_scrapers_module()
+
+        if action.startswith("4"):
+            build_route_itinerary_from_candidates(client, base_url, trip, scrapers_mod)
+            continue
         is_domestic = (trip.get("timezone") or "Asia/Seoul") == "Asia/Seoul"
         default_region = trip.get("destination") or ("불당동" if is_domestic else "오사카")
         trip_dates = (trip.get("start_date"), trip.get("end_date"))
         headless = questionary.confirm("브라우저 창을 숨기고(Headless) 실행할까요?", default=False).ask()
+
+        if action.startswith("3"):
+            region = questionary.text("분석할 지역명 (예: 불당동, 성성동, 성수동):", default=default_region).ask()
+            theme = questionary.text("검색 테마 (예: 데이트 맛집, 디저트 카페, 분위기 술집):", default="데이트 맛집").ask()
+            if region:
+                console.print(f"\n[bold cyan]▶ '{region} {theme} 내돈내산' 블로그 빈도 분석 시작...[/bold cyan]")
+                candidates = asyncio.run(
+                    scrapers_mod.collect_blog_mentions_domestic(
+                        client=client,
+                        base_url=base_url,
+                        trip_id=trip["id"],
+                        region=region,
+                        theme=theme or "데이트 맛집",
+                        headless=bool(headless),
+                    )
+                )
+                preview_and_upload(client, base_url, trip, candidates)
+            continue
 
         if not is_domestic:
             is_japan = (trip.get("timezone") == "Asia/Tokyo") or any(
@@ -727,7 +749,7 @@ def main() -> None:
             if query:
                 console.print(f"\n[bold cyan]▶ 해외 여행 '{query}' 수집 시작...[/bold cyan]")
                 candidates = asyncio.run(
-                    scrapers.collect_international_places(
+                    scrapers_mod.collect_international_places(
                         client=client,
                         base_url=base_url,
                         trip_id=trip["id"],
@@ -757,7 +779,7 @@ def main() -> None:
             for q in presets or []:
                 console.print(f"\n[bold cyan]▶ '{q}' 딥 스크래핑 수집 시작...[/bold cyan]")
                 candidates = asyncio.run(
-                    scrapers.collect_and_merge_domestic(
+                    scrapers_mod.collect_and_merge_domestic(
                         client=client,
                         base_url=base_url,
                         trip_id=trip["id"],
@@ -773,7 +795,7 @@ def main() -> None:
             if query:
                 console.print(f"\n[bold cyan]▶ '{query}' 딥 스크래핑 수집 시작...[/bold cyan]")
                 candidates = asyncio.run(
-                    scrapers.collect_and_merge_domestic(
+                    scrapers_mod.collect_and_merge_domestic(
                         client=client,
                         base_url=base_url,
                         trip_id=trip["id"],
