@@ -45,10 +45,16 @@ def copy_to_clipboard(text: str) -> bool:
 def read_from_clipboard() -> str:
     try:
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", "Get-Clipboard"],
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             check=True,
         )
         return res.stdout or ""
