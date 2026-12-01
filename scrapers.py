@@ -618,8 +618,8 @@ async def fetch_single_leg_naver(
 
                 for (let i = 0; i < lines.length; i++) {
                     const line = lines[i];
-                    if (!duration && /^(?:약\s*)?(\d+시간\s*)?\d+분$/.test(line)) {
-                        duration = line.replace(/^약\s*/, '');
+                    if (!duration && /^(?:약\\s*)?(\\d+시간\\s*)?\\d+분$/.test(line)) {
+                        duration = line.replace(/^약\\s*/, '');
 
                         const nearby = lines.slice(Math.max(0, i - 1), i + 5).join(' ');
                         const distMatch = nearby.match(/([0-9.]+\\s*(?:km|m))/);
