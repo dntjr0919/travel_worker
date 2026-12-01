@@ -532,6 +532,161 @@ async def collect_blog_mentions_domestic(
         )
 
     return candidates
+MODE_LABELS = {
+    "walk": "🚶 도보",
+    "transit": "🚌 대중교통",
+    "car": "🚗 자동차",
+}
+
+
+def parse_duration_minutes(duration_text: str) -> int:
+    """'1시간 25분', '18분' 같은 문자열을 총 분(int)으로 변환한다."""
+    if not duration_text:
+        return 15
+    hours = 0
+    minutes = 0
+    h_match = re.search(r"(\d+)\s*시간", duration_text)
+    m_match = re.search(r"(\d+)\s*분", duration_text)
+    if h_match:
+        hours = int(h_match.group(1))
+    if m_match:
+        minutes = int(m_match.group(1))
+    total = hours * 60 + minutes
+    return total if total > 0 else 10
+
+
+async def fetch_single_leg_naver(
+    context,
+    origin: dict,
+    destination: dict,
+    mode: str = "transit",
+) -> dict:
+    """두 장소(origin -> destination) 간 네이버지도 길찾기 첫 번째 추천 경로를 추출한다."""
+    o_lat, o_lng = origin.get("latitude"), origin.get("longitude")
+    d_lat, d_lng = destination.get("latitude"), destination.get("longitude")
+    o_name = quote(origin.get("name") or "출발지")
+    d_name = quote(destination.get("name") or "도착지")
+
+    if o_lat is None or o_lng is None or d_lat is None or d_lng is None:
+        return {
+            "mode": mode,
+            "duration_min": 15,
+            "summary": f"{MODE_LABELS.get(mode, mode)} (좌표 부족으로 기본 15분 가정)",
+            "route_url": "",
+        }
+
+    # 네이버지도 PC 웹 길찾기 URL (경도,위도 순서 주의)
+    route_url = (
+        f"https://naver.com"
+        f"{o_lng},{o_lat},{o_name}/{d_lng},{d_lat},{d_name}/-/{mode}"
+    )
+
+    page = await context.new_page()
+    try:
+        await page.goto(route_url, wait_until="domcontentloaded", timeout=20000)
+        await page.wait_for_timeout(3000)
+
+        extracted = await page.evaluate(
+            """() => {
+                const bodyText = document.body.innerText || '';
+                const lines = bodyText.split('\\n').map(s => s.trim()).filter(Boolean);
+
+                let duration = '';
+                let distance = '';
+                const extraParts = [];
+
+                for (let i = 0; i < lines.length; i++) {
+                    const line = lines[i];
+                    // 첫 번째 추천 경로의 소요 시간 패턴 탐색 (예: '18분', '1시간 5분')
+                    if (!duration && /^(\\d+시간\\s*)?\\d+분$/.test(line)) {
+                        duration = line;
+                        // 인접한 줄에서 거리(km/m), 환승, 요금/택시비 추출
+                        const nearby = lines.slice(Math.max(0, i - 1), i + 5).join(' ');
+                        const distMatch = nearby.match(/([0-9.]+\\s*(?:km|m))/);
+                        if (distMatch) distance = distMatch[1];
+
+                        const transferMatch = nearby.match(/환승\\s*\\d+회/);
+                        if (transferMatch) extraParts.push(transferMatch[0]);
+
+                        const fareMatch = nearby.match(/(?:요금|택시비|통행료)\\s*[0-9,]+원/);
+                        if (fareMatch) extraParts.push(fareMatch[0]);
+                        break;
+                    }
+                }
+
+                // 대중교통 노선 번호 추출 시도 (예: 버스 900, 1호선 등)
+                const busMatch = bodyText.match(/(?:간선|지선|일반|좌석|직행|마을|급행)\\s*([0-9-]+)/);
+                if (busMatch) extraParts.unshift(`버스 ${busMatch[1]}`);
+
+                return {
+                    duration,
+                    distance,
+                    extra: extraParts.slice(0, 2).join(', '),
+                    noResult: bodyText.includes('길찾기 결과가 없습니다') || bodyText.includes('경로를 찾을 수 없습니다')
+                };
+            }"""
+        )
+
+        # 대중교통 검색 시 초근거리라 결과가 없으면 도보로 자동 폴백
+        if mode == "transit" and (extracted.get("noResult") or not extracted.get("duration")):
+            await page.close()
+            return await fetch_single_leg_naver(context, origin, destination, mode="walk")
+
+        dur_text = extracted.get("duration") or "15분"
+        dur_min = parse_duration_minutes(dur_text)
+        details = [dur_text]
+        if extracted.get("distance"):
+            details.append(extracted["distance"])
+        if extracted.get("extra"):
+            details.append(extracted["extra"])
+
+        label = MODE_LABELS.get(mode, mode)
+        return {
+            "mode": mode,
+            "duration_min": dur_min,
+            "summary": f"{label} 약 {' · '.join(details)}",
+            "route_url": route_url,
+        }
+    except Exception as exc:
+        label = MODE_LABELS.get(mode, mode)
+        return {
+            "mode": mode,
+            "duration_min": 15,
+            "summary": f"{label} 약 15분 (조회 지연으로 기본값 적용)",
+            "route_url": route_url,
+        }
+    finally:
+        await page.close()
+
+
+async def calculate_multi_modal_routes(
+    places: list[dict],
+    mode: str = "transit",
+    headless: bool = False,
+) -> list[dict]:
+    """선택된 장소 리스트의 각 구간(0->1, 1->2 ...) 이동 경로를 순차 계산한다."""
+    if len(places) < 2:
+        return []
+
+    legs: list[dict] = []
+    async with async_playwright() as p:
+        browser = await launch_available_browser(p, headless=headless)
+        # 네이버지도 PC 길찾기 레이아웃이 안정적으로 뜨도록 데스크톱 뷰포트 사용
+        context = await browser.new_context(
+            viewport={"width": 1280, "height": 900},
+            locale="ko-KR",
+        )
+        for idx in range(len(places) - 1):
+            origin = places[idx]
+            dest = places[idx + 1]
+            console.print(
+                f"[dim]구간 {idx + 1} 길찾기 중: {origin['name']} → {dest['name']} ({MODE_LABELS.get(mode, mode)})...[/dim]"
+            )
+            leg = await fetch_single_leg_naver(context, origin, dest, mode=mode)
+            legs.append(leg)
+        await browser.close()
+
+    return legs
 
 
 if __name__ == "__main__":
