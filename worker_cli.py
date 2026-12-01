@@ -19,7 +19,7 @@ from rich.table import Table
 
 console = Console()
 
-APP_VERSION = "v0.6.0"
+APP_VERSION = "v0.6.1"
 GITHUB_REPO = "dntjr0919/travel_worker"
 BASE_DIR = (
     Path(sys.executable).parent
@@ -500,6 +500,12 @@ import os
 
 def check_and_auto_update_release() -> None:
     # 개발 환경(python worker_cli.py)에서는 실행하지 않고 빌드된 .exe에서만 동작
+    import socket
+    try:
+        socket.setdefaulttimeout(1.5)
+        socket.gethostbyname("api.github.com")
+    except Exception:
+        return  # DNS 조회 불가 환경이면 1.5초 내에 즉시 건너뛰고 본 화면 진입
     if not getattr(sys, "frozen", False):
         return
 
@@ -569,6 +575,12 @@ del "%~f0"
 
 
 def update_scrapers_if_configured(cfg: dict) -> None:
+    import socket
+    try:
+        socket.setdefaulttimeout(1.5)
+        socket.gethostbyname("api.github.com")
+    except Exception:
+        return  # DNS 조회 불가 환경이면 1.5초 내에 즉시 건너뛰고 본 화면 진입
     raw_url = (cfg.get("scraper_raw_url") or DEFAULT_SCRAPER_RAW_URL).strip()
     if not raw_url:
         return
