@@ -10,7 +10,6 @@ import sys
 from pathlib import Path
 
 import httpx
-import playwright  # PyInstaller 번들 누락 방지
 import questionary
 from rich.console import Console
 from rich.panel import Panel
@@ -598,18 +597,19 @@ def preview_and_upload(
         generate_and_copy_llm_prompt(client, base_url, trip)
 
 
+def load_scrapers_module():
+    import scrapers
+    importlib.reload(scrapers)
+    return scrapers
+
+
 def main() -> None:
     console.print(Panel.fit(f"[bold teal]Travel Planner 수집 워커 ({APP_VERSION})[/bold teal]"))
-    check_app_release()
     cfg = load_config()
-    update_scrapers_if_configured(cfg)
 
-    try:
-        import scrapers
-        importlib.reload(scrapers)
-    except Exception as exc:
-        console.print(f"[bold red]scrapers.py 로드 실패:[/bold red] {exc}")
-        sys.exit(1)
+    # 버전 확인과 스크립트 패치를 백그라운드로 돌려 시작 지연 0초로 단축
+    threading.Thread(target=check_app_release, daemon=True).start()
+    threading.Thread(target=update_scrapers_if_configured, args=(cfg,), daemon=True).start()
 
     client, user = create_authenticated_client(cfg)
     base_url = cfg["base_url"]
