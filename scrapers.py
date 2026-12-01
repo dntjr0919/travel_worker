@@ -618,8 +618,9 @@ async def fetch_single_leg_naver(
 
                 for (let i = 0; i < lines.length; i++) {
                     const line = lines[i];
-                    if (!duration && /^(\\d+시간\\s*)?\\d+분$/.test(line)) {
-                        duration = line;
+                    if (!duration && /^(?:약\s*)?(\d+시간\s*)?\d+분$/.test(line)) {
+                        duration = line.replace(/^약\s*/, '');
+
                         const nearby = lines.slice(Math.max(0, i - 1), i + 5).join(' ');
                         const distMatch = nearby.match(/([0-9.]+\\s*(?:km|m))/);
                         if (distMatch) distance = distMatch[0];
@@ -649,7 +650,35 @@ async def fetch_single_leg_naver(
             await page.close()
             return await fetch_single_leg_naver(context, origin, destination, mode="walk")
 
-        dur_text = extracted.get("duration") or "15분"
+        dur_text = extracted.get("duration")
+        if not dur_text:
+            # 네이버지도에서 경로를 못 찾은 경우 (예: 도보 10km 초과 초장거리) 직선거리 기반 현실적 추정치 계산
+            import math
+            r = 6371.0
+            dlat = math.radians(float(d_lat) - float(o_lat))
+            dlng = math.radians(float(d_lng) - float(o_lng))
+            a = (
+                math.sin(dlat / 2) ** 2
+                + math.cos(math.radians(float(o_lat)))
+                * math.cos(math.radians(float(d_lat)))
+                * math.sin(dlng / 2) ** 2
+            )
+            straight_km = r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+            road_km = straight_km * 1.3  # 실제 도로 우회 계수 반영
+
+            speed_kmh = 4.0 if mode == "walk" else (30.0 if mode == "car" else 20.0)
+            est_min = max(10, int(round((road_km / speed_kmh) * 60)))
+            h_part, m_part = divmod(est_min, 60)
+            est_text = f"{h_part}시간 {m_part}분" if h_part > 0 else f"{m_part}분"
+            label = MODE_LABELS.get(mode, mode)
+
+            return {
+                "mode": mode,
+                "duration_min": est_min,
+                "summary": f"{label} 약 {est_text} · 약 {road_km:.1f}km (초장거리/경로 미제공 추정)",
+                "route_url": route_url,
+            }
+
         dur_min = parse_duration_minutes(dur_text)
         details = [dur_text]
         if extracted.get("distance"):
@@ -668,10 +697,11 @@ async def fetch_single_leg_naver(
         label = MODE_LABELS.get(mode, mode)
         return {
             "mode": mode,
-            "duration_min": 15,
-            "summary": f"{label} 약 15분 (조회 지연으로 기본값 적용)",
+            "duration_min": 30,
+            "summary": f"{label} 약 30분 (조회 지연으로 기본값 적용)",
             "route_url": route_url,
         }
+
     finally:
         await page.close()
 

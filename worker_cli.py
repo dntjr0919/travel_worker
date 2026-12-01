@@ -287,19 +287,55 @@ def build_route_itinerary_from_candidates(
             rounded_move = ((move_min + 4) // 5) * 5
             cur_dt = end_dt + timedelta(minutes=max(5, rounded_move))
 
+    # 5. 생성된 타임테이블 미리보기 및 개별 선택 등록 (자정/여행기간 초과 자동 감지)
+    max_end_str = f"{str(trip.get('end_date') or target_date)[:10]} 23:59"
+    try:
+        max_end_dt = datetime.strptime(max_end_str, "%Y-%m-%d %H:%M")
+    except ValueError:
+        max_end_dt = None
+
     table = Table(title=f"혼합 교통수단 길찾기 반영 일정 미리보기 ({len(built_items)}건)", expand=True)
     table.add_column("순서", justify="right", width=4)
-    table.add_column("시간", width=12)
+    table.add_column("날짜/시간", width=18)
     table.add_column("장소명", style="bold", ratio=1)
     table.add_column("이동 경로 및 메모 요약", ratio=3)
 
-    for idx, it in enumerate(built_items, 1):
-        first_line = (it["memo"] or "").replace("\n", " | ")[:85]
-        table.add_row(str(idx), f"{it['start_time']}~{it['end_time']}", it["title"], first_line)
+    choices = []
+    for idx, it in enumerate(built_items):
+        # 날짜가 자정을 넘겼는지 계산
+        item_dt_str = f"{it['date']} {it['start_time']}"
+        is_overflow = False
+        if max_end_dt:
+            try:
+                cur_item_dt = datetime.strptime(item_dt_str, "%Y-%m-%d %H:%M")
+                # 앞선 일정보다 시각이 작아졌으면 자정을 넘긴 것(익일)
+                if idx > 0 and it["start_time"] < built_items[0]["start_time"]:
+                    is_overflow = True
+                elif cur_item_dt > max_end_dt:
+                    is_overflow = True
+            except ValueError:
+                pass
+
+        warn_tag = "⚠️ [기간초과] " if is_overflow else ""
+        first_line = warn_tag + (it["memo"] or "").replace("\n", " | ")[:80]
+        table.add_row(str(idx + 1), f"{it['date']} {it['start_time']}~{it['end_time']}", it["title"], first_line)
+
+        choices.append(
+            questionary.Choice(
+                title=f"{warn_tag}[{it['start_time']}~{it['end_time']}] {it['title']}",
+                value=idx,
+                checked=(not is_overflow),
+            )
+        )
 
     console.print(table)
 
-    if not questionary.confirm("이 타임테이블을 여행 계획 일정으로 바로 등록할까요?", default=True).ask():
+    selected_indices = questionary.checkbox(
+        "서버에 등록할 일정을 선택하세요 (기간 초과 항목은 자동 해제됨, 스페이스바 선택 / 엔터 확정):",
+        choices=choices,
+    ).ask()
+
+    if not selected_indices:
         console.print("[dim]등록을 취소했습니다.[/dim]")
         return
 
@@ -308,14 +344,14 @@ def build_route_itinerary_from_candidates(
         f"{base_url}/api/trips/{trip['id']}/external-llm-itinerary/import",
         json={
             "raw_json": json.dumps(payload_doc, ensure_ascii=False),
-            "selected_indices": list(range(len(built_items))),
+            "selected_indices": selected_indices,
         },
     )
     if imp_res.status_code == 200:
-        count = imp_res.json().get("created_count", len(built_items))
+        count = imp_res.json().get("created_count", len(selected_indices))
         console.print(
             Panel(
-                f"[bold green]✓ 혼합 교통수단 이동 시간이 반영된 {count}개 일정이 등록되었습니다![/bold green]\n"
+                f"[bold green]✓ 선택한 {count}개 일정이 여행 계획에 등록되었습니다![/bold green]\n"
                 f"웹 확인: {base_url}/trips/{trip['id']}",
                 title="동선 일정 등록 완료",
             )
