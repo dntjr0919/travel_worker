@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 import asyncio
+from datetime import datetime, timedelta
 import importlib
 import json
 import re
+import socket
 import subprocess
 import sys
-from pathlib import Path
 import tempfile
 import threading
+from pathlib import Path
 import zipfile
+
 import httpx
 import questionary
 from rich.console import Console
@@ -21,29 +23,52 @@ console = Console()
 
 APP_VERSION = "v0.6.1"
 GITHUB_REPO = "dntjr0919/travel_worker"
+DEFAULT_SERVER_URL = "https://" + ".".join(["yws123", "duckdns", "org"])
+GITHUB_RAW_HOST = ".".join(["raw", "githubusercontent", "com"])
+GITHUB_API_HOST = ".".join(["api", "github", "com"])
+DEFAULT_SCRAPER_RAW_URL = f"https://{GITHUB_RAW_HOST}/{GITHUB_REPO}/main/scrapers.py"
+
 BASE_DIR = (
     Path(sys.executable).parent
     if getattr(sys, "frozen", False)
     else Path(__file__).resolve().parent
 )
 CONFIG_PATH = BASE_DIR / "config.json"
-DEFAULT_SERVER_URL = "https://duckdns.org"
-DEFAULT_SCRAPER_RAW_URL = f"https://githubusercontent.com{GITHUB_REPO}/main/scrapers.py"
 
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 
-def copy_to_clipboard(text: str) -> bool:
+def make_http_client(timeout: float = 15.0) -> httpx.Client:
+    """Windows 프록시 간섭을 차단하고 IPv4 우선 통신하는 httpx 클라이언트를 생성한다."""
+    transport = httpx.HTTPTransport(local_address="0.0.0.0", retries=1)
+    return httpx.Client(
+        timeout=timeout,
+        follow_redirects=True,
+        trust_env=False,
+        transport=transport,
+    )
+
+
+def can_resolve_host(host: str, timeout: float = 1.5) -> bool:
+    old_timeout = socket.getdefaulttimeout()
     try:
-        subprocess.run(
-            ["clip"],
-            input=text.encode("utf-16le"),
-            check=True,
-        )
+        socket.setdefaulttimeout(timeout)
+        socket.gethostbyname(host)
         return True
     except Exception:
         return False
+    finally:
+        socket.setdefaulttimeout(old_timeout)
+
+
+def copy_to_clipboard(text: str) -> bool:
+    try:
+        subprocess.run(["clip"], input=text.encode("utf-16le"), check=True)
+        return True
+    except Exception:
+        return False
+
 
 def read_from_clipboard() -> str:
     try:
@@ -63,10 +88,7 @@ def read_from_clipboard() -> str:
         return res.stdout or ""
     except Exception:
         return ""
-
-
 def parse_and_import_llm_text(client: httpx.Client, base_url: str, trip: dict, raw: str) -> None:
-    """외부 LLM의 원본 텍스트(자동 추출 또는 클립보드)를 정화하여 미리보기 테이블 출력 및 선택 등록한다."""
     if not raw or not raw.strip():
         console.print("[yellow]! 처리할 응답 텍스트가 비어 있습니다.[/yellow]")
         return
@@ -230,11 +252,11 @@ def auto_run_web_llm_itinerary(client: httpx.Client, base_url: str, trip: dict, 
     llm_key = questionary.select(
         "자동 질의할 웹 LLM 플랫폼을 선택하세요 (최초 1회 로그인 시 세션 유지):",
         choices=[
-            questionary.Choice("1. Perplexity (비로그인/로그인 모두 빠름)", value="perplexity"),
-            questionary.Choice("2. ChatGPT", value="chatgpt"),
-            questionary.Choice("3. Google Gemini", value="gemini"),
-            questionary.Choice("4. Claude", value="claude"),
-            questionary.Choice("5. Grok", value="grok"),
+            questionary.Choice("1. Perplexity (임시채팅 / 빠름)", value="perplexity"),
+            questionary.Choice("2. ChatGPT (임시채팅)", value="chatgpt"),
+            questionary.Choice("3. Google Gemini (임시채팅)", value="gemini"),
+            questionary.Choice("4. Claude (임시채팅)", value="claude"),
+            questionary.Choice("5. Grok (임시채팅)", value="grok"),
             questionary.Choice("6. Custom URL 직접 입력", value="custom"),
         ],
     ).ask()
@@ -264,7 +286,6 @@ def auto_run_web_llm_itinerary(client: httpx.Client, base_url: str, trip: dict, 
     except Exception as exc:
         console.print(f"[red]! 웹 LLM 자동 실행 중 오류 ({exc})[/red]")
         console.print("[dim]참고: 브라우저에서 답변이 생성되었다면 직접 복사(Ctrl+C) 후 7번 메뉴로 바로 등록할 수 있습니다.[/dim]")
-
 def build_route_itinerary_from_candidates(
     client: httpx.Client,
     base_url: str,
@@ -399,7 +420,6 @@ def build_route_itinerary_from_candidates(
             rounded_move = ((move_min + 4) // 5) * 5
             cur_dt = end_dt + timedelta(minutes=max(5, rounded_move))
 
-    # 5. 생성된 타임테이블 미리보기 및 개별 선택 등록 (자정/여행기간 초과 자동 감지)
     max_end_str = f"{str(trip.get('end_date') or target_date)[:10]} 23:59"
     try:
         max_end_dt = datetime.strptime(max_end_str, "%Y-%m-%d %H:%M")
@@ -414,13 +434,11 @@ def build_route_itinerary_from_candidates(
 
     choices = []
     for idx, it in enumerate(built_items):
-        # 날짜가 자정을 넘겼는지 계산
         item_dt_str = f"{it['date']} {it['start_time']}"
         is_overflow = False
         if max_end_dt:
             try:
                 cur_item_dt = datetime.strptime(item_dt_str, "%Y-%m-%d %H:%M")
-                # 앞선 일정보다 시각이 작아졌으면 자정을 넘긴 것(익일)
                 if idx > 0 and it["start_time"] < built_items[0]["start_time"]:
                     is_overflow = True
                 elif cur_item_dt > max_end_dt:
@@ -470,8 +488,6 @@ def build_route_itinerary_from_candidates(
         )
     else:
         console.print(f"[red]! 서버 등록 실패 ({imp_res.status_code}):[/red] {imp_res.text}")
-
-
 def load_config() -> dict:
     defaults = {
         "base_url": DEFAULT_SERVER_URL,
@@ -481,8 +497,10 @@ def load_config() -> dict:
     if CONFIG_PATH.exists():
         try:
             saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if not saved.get("scraper_raw_url"):
+            if not saved.get("scraper_raw_url") or "://githubusercontent.com" not in saved["scraper_raw_url"]:
                 saved["scraper_raw_url"] = DEFAULT_SCRAPER_RAW_URL
+            if not saved.get("base_url") or saved["base_url"].rstrip("/") == "https://duckdns.org":
+                saved["base_url"] = DEFAULT_SERVER_URL
             return {**defaults, **saved}
         except Exception:
             pass
@@ -496,68 +514,60 @@ def save_config(cfg: dict) -> None:
     )
 
 
-import os
-
 def check_and_auto_update_release() -> None:
-    # 개발 환경(python worker_cli.py)에서는 실행하지 않고 빌드된 .exe에서만 동작
-    import socket
-    try:
-        socket.setdefaulttimeout(1.5)
-        socket.gethostbyname("api.github.com")
-    except Exception:
-        return  # DNS 조회 불가 환경이면 1.5초 내에 즉시 건너뛰고 본 화면 진입
     if not getattr(sys, "frozen", False):
         return
+    if not can_resolve_host(GITHUB_API_HOST):
+        return
 
-    url = f"https://github.com{GITHUB_REPO}/releases/latest"
+    url = f"https://{GITHUB_API_HOST}/repos/{GITHUB_REPO}/releases/latest"
     try:
-        res = httpx.get(url, headers={"Accept": "application/vnd.github+json"}, timeout=6.0)
-        if res.status_code != 200:
-            return
-        data = res.json()
-        latest_tag = (data.get("tag_name") or "").strip()
-        if not latest_tag or latest_tag == APP_VERSION:
-            return
+        with make_http_client(timeout=4.0) as client:
+            res = client.get(url, headers={"Accept": "application/vnd.github+json"})
+            if res.status_code != 200:
+                return
+            data = res.json()
+            latest_tag = (data.get("tag_name") or "").strip()
+            if not latest_tag or latest_tag == APP_VERSION:
+                return
 
-        # win64.zip 에셋 URL 찾기
-        zip_url = ""
-        for asset in data.get("assets") or []:
-            name = asset.get("name") or ""
-            if name.endswith("-win64.zip"):
-                zip_url = asset.get("browser_download_url") or ""
-                break
+            zip_url = ""
+            for asset in data.get("assets") or []:
+                name = asset.get("name") or ""
+                if name.endswith("-win64.zip"):
+                    zip_url = asset.get("browser_download_url") or ""
+                    break
 
-        if not zip_url:
-            return
+            if not zip_url:
+                return
 
-        console.print(
-            Panel(
-                f"새 버전 [bold yellow]{latest_tag}[/bold yellow] 이(가) 출시되었습니다! (현재: {APP_VERSION})",
-                title="업데이트 발견",
-                border_style="yellow",
+            console.print(
+                Panel(
+                    f"새 버전 [bold yellow]{latest_tag}[/bold yellow] 이(가) 출시되었습니다! (현재: {APP_VERSION})",
+                    title="업데이트 발견",
+                    border_style="yellow",
+                )
             )
-        )
-        if not questionary.confirm("지금 자동으로 다운로드하여 업데이트 후 재시작할까요?", default=True).ask():
-            return
+            if not questionary.confirm("지금 자동으로 다운로드하여 업데이트 후 재시작할까요?", default=True).ask():
+                return
 
-        console.print("[cyan]최신 버전 다운로드 및 압축 해제 중...[/cyan]")
-        tmp_dir = Path(tempfile.mkdtemp(prefix="tw_update_"))
-        zip_path = tmp_dir / "update.zip"
+            console.print("[cyan]최신 버전 다운로드 및 압축 해제 중...[/cyan]")
+            tmp_dir = Path(tempfile.mkdtemp(prefix="tw_update_"))
+            zip_path = tmp_dir / "update.zip"
 
-        with httpx.stream("GET", zip_url, follow_redirects=True, timeout=60.0) as r:
-            r.raise_for_status()
-            with zip_path.open("wb") as f:
-                for chunk in r.iter_bytes(chunk_size=8192):
-                    f.write(chunk)
+            with client.stream("GET", zip_url, timeout=60.0) as r:
+                r.raise_for_status()
+                with zip_path.open("wb") as f:
+                    for chunk in r.iter_bytes(chunk_size=8192):
+                        f.write(chunk)
 
-        extract_dir = tmp_dir / "extracted"
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(extract_dir)
+            extract_dir = tmp_dir / "extracted"
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(extract_dir)
 
-        # Windows 실행 중인 .exe 자가 교체를 위한 임시 배치 스크립트 생성
-        bat_path = tmp_dir / "apply_update.bat"
-        exe_path = BASE_DIR / "travel_worker.exe"
-        bat_content = f"""@echo off
+            bat_path = tmp_dir / "apply_update.bat"
+            exe_path = BASE_DIR / "travel_worker.exe"
+            bat_content = f"""@echo off
 chcp 65001 >nul
 echo 업데이트를 적용하는 중입니다. 잠시만 기다려주세요...
 timeout /t 2 /nobreak >nul
@@ -565,38 +575,35 @@ xcopy /E /Y /I "{extract_dir}\\*" "{BASE_DIR}\\" >nul
 start "" "{exe_path}"
 del "%~f0"
 """
-        bat_path.write_text(bat_content, encoding="utf-8")
-        console.print("[green]✓ 업데이트 준비 완료! 앱을 재시작합니다...[/green]")
-        subprocess.Popen(["cmd", "/c", str(bat_path)], creationflags=subprocess.CREATE_NEW_CONSOLE)
-        sys.exit(0)
-
+            bat_path.write_text(bat_content, encoding="utf-8")
+            console.print("[green]✓ 업데이트 준비 완료! 앱을 재시작합니다...[/green]")
+            subprocess.Popen(["cmd", "/c", str(bat_path)], creationflags=subprocess.CREATE_NEW_CONSOLE)
+            sys.exit(0)
     except Exception as exc:
         console.print(f"[dim]! 업데이트 확인 건너뜀 ({exc})[/dim]")
 
 
 def update_scrapers_if_configured(cfg: dict) -> None:
-    import socket
-    try:
-        socket.setdefaulttimeout(1.5)
-        socket.gethostbyname("api.github.com")
-    except Exception:
-        return  # DNS 조회 불가 환경이면 1.5초 내에 즉시 건너뛰고 본 화면 진입
+    if not can_resolve_host(GITHUB_RAW_HOST):
+        return
     raw_url = (cfg.get("scraper_raw_url") or DEFAULT_SCRAPER_RAW_URL).strip()
     if not raw_url:
         return
     try:
-        console.print("[dim]GitHub에서 최신 scrapers.py 확인 중...[/dim]")
-        res = httpx.get(raw_url, timeout=5.0)
-        if res.status_code == 200 and "def collect_and_merge_domestic" in res.text:
-            local_file = BASE_DIR / "scrapers.py"
-            if not local_file.exists() or local_file.read_text(encoding="utf-8") != res.text:
-                local_file.write_text(res.text, encoding="utf-8")
-                console.print("[green]✓ 최신 scrapers.py 자동 패치 완료![/green]")
-    except Exception as exc:
-        console.print(f"[yellow]! 스크립트 원격 확인 생략 ({exc})[/yellow]")
+        with make_http_client(timeout=4.0) as client:
+            res = client.get(raw_url)
+            if res.status_code == 200 and "def collect_and_merge_domestic" in res.text:
+                local_file = BASE_DIR / "scrapers.py"
+                if not local_file.exists() or local_file.read_text(encoding="utf-8") != res.text:
+                    local_file.write_text(res.text, encoding="utf-8")
+                    console.print("[green]✓ 최신 scrapers.py 자동 패치 완료![/green]")
+    except Exception:
+        pass
+
+
 def create_authenticated_client(cfg: dict) -> tuple[httpx.Client, dict]:
     base_url = (cfg.get("base_url") or DEFAULT_SERVER_URL).rstrip("/")
-    client = httpx.Client(timeout=15.0, follow_redirects=True)
+    client = make_http_client(timeout=15.0)
 
     if cfg.get("session_cookie"):
         client.cookies.set("session", cfg["session_cookie"])
@@ -630,8 +637,6 @@ def create_authenticated_client(cfg: dict) -> tuple[httpx.Client, dict]:
     cfg["session_cookie"] = client.cookies.get("session") or ""
     save_config(cfg)
     return client, login_res.json()
-
-
 def select_trip(client: httpx.Client, base_url: str) -> dict | None:
     res = client.get(f"{base_url}/api/trips")
     if res.status_code != 200:
@@ -653,59 +658,6 @@ def select_trip(client: httpx.Client, base_url: str) -> dict | None:
     return questionary.select("대상 데이트/여행 계획을 선택하세요:", choices=choices).ask()
 
 
-def generate_and_copy_llm_prompt(client: httpx.Client, base_url: str, trip: dict) -> None:
-    res = client.get(f"{base_url}/api/trips/{trip['id']}/place-candidates")
-    if res.status_code != 200:
-        console.print("[red]장소 후보 목록을 불러오지 못했습니다.[/red]")
-        return
-
-    candidates = res.json()
-    if not candidates:
-        console.print("[yellow]저장된 장소 후보가 없습니다. 먼저 수집해서 후보를 올려주세요.[/yellow]")
-        return
-
-    extra_req = questionary.text(
-        "외부 LLM에 추가할 데이트 조건 (없으면 엔터):",
-        default="동선이 겹치지 않게 점심 -> 디저트 카페 -> 산책/놀거리 -> 저녁 순으로 짜주고, 휴무일 경고가 있는 곳은 피해줘.",
-    ).ask()
-
-    candidate_lines = []
-    for idx, c in enumerate(candidates, 1):
-        coord = f"({c['latitude']}, {c['longitude']})" if c.get("latitude") and c.get("longitude") else "좌표없음"
-        memo_flat = (c.get("memo") or "").replace("\n", " | ")
-        url = c.get("map_url") or ""
-        candidate_lines.append(
-            f"{idx}. {c['name']} | 카테고리: {c.get('category') or '기타'} | 주소: {c.get('address') or '-'} | 좌표: {coord} | 지도URL: {url} | 상세정보: {memo_flat}"
-        )
-
-    prompt = "\n".join(
-        [
-            "아래 [저장된 장소 후보 목록]의 실제 위치 좌표와 영업시간·휴무일 정보를 우선 활용하여 최적의 데이트·여행 일정 JSON을 만들어 주세요.",
-            f"여행 정보: 제목='{trip['title']}', 목적지='{trip.get('destination') or ''}', 기간='{trip['start_date']} ~ {trip['end_date']}'",
-            f"추가 요청사항: {extra_req or '없음'}",
-            "",
-            "[저장된 장소 후보 목록]",
-            *candidate_lines,
-            "",
-            "출력 규칙:",
-            '- 설명이나 마크다운 코드 펜스 없이 {"version":1,"items":[...]} 형태의 순수 JSON 객체 하나만 출력하세요.',
-            '- 각 항목은 date(YYYY-MM-DD), start_time(HH:MM), end_time(HH:MM), title(1~120자), memo(이동 팁/추천 메뉴 등), place_name(후보 상호명 그대로), place_url(후보의 지도URL 또는 빈 문자열) 키만 사용하세요.',
-            "- 답변에, [2] 같은 출처 각주 번호를 절대 넣지 마세요.",
-        ]
-    )
-
-    if copy_to_clipboard(prompt):
-        console.print(
-            Panel(
-                f"[bold green]✓ 총 {len(candidates)}개 후보 정보가 담긴 코스 생성 프롬프트를 클립보드에 복사했습니다![/bold green]\n"
-                f"이제 Perplexity / ChatGPT / Gemini에 그대로 붙여넣기(Ctrl+V)한 뒤,\n"
-                f"나온 JSON 결과를 [cyan]{base_url}/trips/{trip['id']}[/cyan] 의 [여행 도구 > AI 일정 > 외부 LLM JSON 일정 가져오기]에 붙여넣으세요.",
-                title="외부 LLM 프롬프트 복사 완료",
-            )
-        )
-    else:
-        console.print("[yellow]! 클립보드 자동 복사에 실패했습니다. 아래 텍스트를 직접 복사하세요:[/yellow]\n")
-        console.print(prompt)
 def preview_and_upload(
     client: httpx.Client,
     base_url: str,
@@ -836,8 +788,6 @@ def main() -> None:
 
         scrapers_mod = load_scrapers_module()
 
-        scrapers_mod = load_scrapers_module()
-
         if action.startswith("4"):
             build_route_itinerary_from_candidates(client, base_url, trip, scrapers_mod)
             continue
@@ -947,3 +897,4 @@ if __name__ == "__main__":
         console.print(f"\n[bold red]오류 발생:[/bold red] {exc}")
         if getattr(sys, "frozen", False):
             input("\n엔터 키를 누르면 창이 닫힙니다...")
+
