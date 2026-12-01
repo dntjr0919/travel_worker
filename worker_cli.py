@@ -85,17 +85,59 @@ def clean_and_import_clipboard_json(client: httpx.Client, base_url: str, trip: d
         console.print("[yellow]! 등록할 일정(items)이 비어 있습니다.[/yellow]")
         return
 
-    console.print(f"[cyan]✓ 총 {len(items)}개 일정을 감지했습니다. 서버로 바로 등록합니다...[/cyan]")
-    indices = list(range(len(items)))
+    # 3. 미리보기 테이블 출력
+    table = Table(title=f"클립보드 일정 미리보기 ({len(items)}건)")
+    table.add_column("번호", justify="right", width=4)
+    table.add_column("날짜", width=11)
+    table.add_column("시간", width=13)
+    table.add_column("일정 제목", style="bold", width=22)
+    table.add_column("장소", width=16)
+    table.add_column("메모 요약")
+
+    choices = []
+    for idx, item in enumerate(items):
+        d_str = str(item.get("date") or "-")
+        s_time = str(item.get("start_time") or "")
+        e_time = str(item.get("end_time") or "")
+        time_range = f"{s_time}~{e_time}" if e_time else (s_time or "-")
+        title = str(item.get("title") or "제목 없음")
+        place = str(item.get("place_name") or "-")
+        memo_short = str(item.get("memo") or "").replace("\n", " ")[:45]
+
+        table.add_row(str(idx + 1), d_str, time_range, title, place, memo_short)
+        choices.append(
+            questionary.Choice(
+                title=f"[{d_str} {time_range}] {title} ({place})",
+                value=idx,
+                checked=True,
+            )
+        )
+
+    console.print(table)
+
+    # 4. 개별 항목 체크박스 선택
+    selected_indices = questionary.checkbox(
+        "서버에 등록할 일정을 선택하세요 (스페이스바 선택/해제, 엔터 확정):",
+        choices=choices,
+    ).ask()
+
+    if not selected_indices:
+        console.print("[dim]일정 등록을 취소했습니다.[/dim]")
+        return
+
+    # 5. 선택한 인덱스만 서버로 전송
     res = client.post(
         f"{base_url}/api/trips/{trip['id']}/external-llm-itinerary/import",
-        json={"raw_json": json.dumps(parsed, ensure_ascii=False), "selected_indices": indices},
+        json={
+            "raw_json": json.dumps(parsed, ensure_ascii=False),
+            "selected_indices": selected_indices,
+        },
     )
     if res.status_code == 200:
-        count = res.json().get("created_count", len(items))
+        count = res.json().get("created_count", len(selected_indices))
         console.print(
             Panel(
-                f"[bold green]✓ {count}개 일정이 여행 계획에 즉시 등록되었습니다![/bold green]\n"
+                f"[bold green]✓ 선택한 {count}개 일정이 여행 계획에 등록되었습니다![/bold green]\n"
                 f"웹 확인: {base_url}/trips/{trip['id']}",
                 title="일정 등록 완료",
             )
