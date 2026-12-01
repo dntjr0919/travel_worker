@@ -17,7 +17,7 @@ from rich.table import Table
 
 console = Console()
 
-APP_VERSION = "v0.4.1"
+APP_VERSION = "v0.4.2"
 GITHUB_REPO = "dntjr0919/travel_worker"
 BASE_DIR = (
     Path(sys.executable).parent
