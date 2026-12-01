@@ -8,7 +8,9 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-
+import tempfile
+import threading
+import zipfile
 import httpx
 import questionary
 from rich.console import Console
@@ -17,7 +19,7 @@ from rich.table import Table
 
 console = Console()
 
-APP_VERSION = "v0.4.2"
+APP_VERSION = "v0.5.0"
 GITHUB_REPO = "dntjr0919/travel_worker"
 BASE_DIR = (
     Path(sys.executable).parent
@@ -383,26 +385,76 @@ def save_config(cfg: dict) -> None:
     )
 
 
-def check_app_release() -> None:
+import os
+
+def check_and_auto_update_release() -> None:
+    # 개발 환경(python worker_cli.py)에서는 실행하지 않고 빌드된 .exe에서만 동작
+    if not getattr(sys, "frozen", False):
+        return
+
     url = f"https://github.com{GITHUB_REPO}/releases/latest"
     try:
-        res = httpx.get(url, headers={"Accept": "application/vnd.github+json"}, timeout=4.0)
+        res = httpx.get(url, headers={"Accept": "application/vnd.github+json"}, timeout=6.0)
         if res.status_code != 200:
             return
         data = res.json()
         latest_tag = (data.get("tag_name") or "").strip()
-        if latest_tag and latest_tag != APP_VERSION:
-            html_url = data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases"
-            console.print(
-                Panel(
-                    f"새 워커 버전 [bold yellow]{latest_tag}[/bold yellow] 출시! (현재: {APP_VERSION})\n"
-                    f"다운로드: {html_url}",
-                    title="업데이트 알림",
-                    border_style="yellow",
-                )
+        if not latest_tag or latest_tag == APP_VERSION:
+            return
+
+        # win64.zip 에셋 URL 찾기
+        zip_url = ""
+        for asset in data.get("assets") or []:
+            name = asset.get("name") or ""
+            if name.endswith("-win64.zip"):
+                zip_url = asset.get("browser_download_url") or ""
+                break
+
+        if not zip_url:
+            return
+
+        console.print(
+            Panel(
+                f"새 버전 [bold yellow]{latest_tag}[/bold yellow] 이(가) 출시되었습니다! (현재: {APP_VERSION})",
+                title="업데이트 발견",
+                border_style="yellow",
             )
-    except Exception:
-        pass
+        )
+        if not questionary.confirm("지금 자동으로 다운로드하여 업데이트 후 재시작할까요?", default=True).ask():
+            return
+
+        console.print("[cyan]최신 버전 다운로드 및 압축 해제 중...[/cyan]")
+        tmp_dir = Path(tempfile.mkdtemp(prefix="tw_update_"))
+        zip_path = tmp_dir / "update.zip"
+
+        with httpx.stream("GET", zip_url, follow_redirects=True, timeout=60.0) as r:
+            r.raise_for_status()
+            with zip_path.open("wb") as f:
+                for chunk in r.iter_bytes(chunk_size=8192):
+                    f.write(chunk)
+
+        extract_dir = tmp_dir / "extracted"
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(extract_dir)
+
+        # Windows 실행 중인 .exe 자가 교체를 위한 임시 배치 스크립트 생성
+        bat_path = tmp_dir / "apply_update.bat"
+        exe_path = BASE_DIR / "travel_worker.exe"
+        bat_content = f"""@echo off
+chcp 65001 >nul
+echo 업데이트를 적용하는 중입니다. 잠시만 기다려주세요...
+timeout /t 2 /nobreak >nul
+xcopy /E /Y /I "{extract_dir}\\*" "{BASE_DIR}\\" >nul
+start "" "{exe_path}"
+del "%~f0"
+"""
+        bat_path.write_text(bat_content, encoding="utf-8")
+        console.print("[green]✓ 업데이트 준비 완료! 앱을 재시작합니다...[/green]")
+        subprocess.Popen(["cmd", "/c", str(bat_path)], creationflags=subprocess.CREATE_NEW_CONSOLE)
+        sys.exit(0)
+
+    except Exception as exc:
+        console.print(f"[dim]! 업데이트 확인 건너뜀 ({exc})[/dim]")
 
 
 def update_scrapers_if_configured(cfg: dict) -> None:
