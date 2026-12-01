@@ -16,7 +16,7 @@ from rich.table import Table
 
 console = Console()
 
-APP_VERSION = "v0.1.0"
+APP_VERSION = "v0.2.1"
 GITHUB_REPO = "dntjr0919/travel_worker"
 BASE_DIR = (
     Path(sys.executable).parent
@@ -41,6 +41,67 @@ def copy_to_clipboard(text: str) -> bool:
         return True
     except Exception:
         return False
+
+def read_from_clipboard() -> str:
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Get-Clipboard"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return res.stdout or ""
+    except Exception:
+        return ""
+
+
+def clean_and_import_clipboard_json(client: httpx.Client, base_url: str, trip: dict) -> None:
+    raw = read_from_clipboard()
+    if not raw.strip():
+        console.print("[yellow]! 클립보드가 비어 있습니다. 외부 LLM의 응답을 먼저 복사(Ctrl+C)하세요.[/yellow]")
+        return
+
+    # 1. 마크다운 백슬래시 이스케이프(\_, \[, \], \{, \}, \~ 등) 및 인용 각주 제거
+    cleaned = re.sub(r"\\([_\[\]{}~\-+*#!.])", r"\1", raw)
+    cleaned = re.sub(r"```(?:json)?\s*|\s*```", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"([\}\]])\s*(?:\[\d+\])+", r"\1", cleaned)
+
+    # 2. JSON 객체 구간만 추출
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        console.print("[red]! 클립보드 내용에서 JSON 객체({ ... })를 찾지 못했습니다.[/red]")
+        return
+
+    json_str = cleaned[start : end + 1]
+    try:
+        parsed = json.loads(json_str)
+    except json.JSONDecodeError as exc:
+        console.print(f"[red]! JSON 파싱 실패 ({exc.msg}):[/red]\n{json_str[:300]}")
+        return
+
+    items = parsed.get("items") or []
+    if not items:
+        console.print("[yellow]! 등록할 일정(items)이 비어 있습니다.[/yellow]")
+        return
+
+    console.print(f"[cyan]✓ 총 {len(items)}개 일정을 감지했습니다. 서버로 바로 등록합니다...[/cyan]")
+    indices = list(range(len(items)))
+    res = client.post(
+        f"{base_url}/api/trips/{trip['id']}/external-llm-itinerary/import",
+        json={"raw_json": json.dumps(parsed, ensure_ascii=False), "selected_indices": indices},
+    )
+    if res.status_code == 200:
+        count = res.json().get("created_count", len(items))
+        console.print(
+            Panel(
+                f"[bold green]✓ {count}개 일정이 여행 계획에 즉시 등록되었습니다![/bold green]\n"
+                f"웹 확인: {base_url}/trips/{trip['id']}",
+                title="일정 등록 완료",
+            )
+        )
+    else:
+        console.print(f"[red]! 서버 등록 실패 ({res.status_code}):[/red] {res.text}")
 
 
 def load_config() -> dict:
@@ -305,16 +366,17 @@ def main() -> None:
                 "1. 데이트 코스 멀티 키워드 한방 수집 + 딥 스크래핑",
                 "2. 단일 키워드 직접 검색 수집 + 딥 스크래핑",
                 "3. 저장된 후보들로 외부 LLM 코스 프롬프트 생성 및 클립보드 복사",
-                "4. 계정 변경 / 로그아웃",
-                "5. 종료",
+                "4. 클립보드 외부 LLM JSON 정화 및 서버 일정 바로 등록",
+                "5. 계정 변경 / 로그아웃",
+                "6. 종료",
             ],
         ).ask()
 
-        if not action or action.startswith("5"):
+        if not action or action.startswith("6"):
             console.print("[dim]워커를 종료합니다.[/dim]")
             break
 
-        if action.startswith("4"):
+        if action.startswith("5"):
             cfg["session_cookie"] = ""
             save_config(cfg)
             client, user = create_authenticated_client(cfg)
@@ -327,6 +389,10 @@ def main() -> None:
 
         if action.startswith("3"):
             generate_and_copy_llm_prompt(client, base_url, trip)
+            continue
+
+        if action.startswith("4"):
+            clean_and_import_clipboard_json(client, base_url, trip)
             continue
 
         default_region = trip.get("destination") or "불당동"
