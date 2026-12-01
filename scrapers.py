@@ -407,6 +407,132 @@ async def collect_and_merge_domestic(
     )
     return final_candidates
 
+from collections import Counter
+
+
+def extract_candidate_names_from_texts(texts: list[str], region_tokens: list[str]) -> list[tuple[str, int]]:
+    """블로그 제목/요약 문장들에서 반복 언급된 상호명 후보를 빈도순으로 추출한다."""
+    stop_words = {
+        "내돈내산", "솔직후기", "후기", "리뷰", "추천", "맛집", "카페", "데이트",
+        "코스", "주말", "일상", "기록", "방문", "다녀온", "정리", "리스트",
+        "분위기", "좋은", "가볼만한곳", "총정리", "베스트", "핫플", "브런치",
+        "디저트", "식당", "밥집", "술집", "주차", "웨이팅", "예약", "가격", "메뉴",
+        *region_tokens,
+    }
+    counter: Counter[str] = Counter()
+
+    for text in texts:
+        # 1. 따옴표/대괄호/꺾쇠 안의 상호명 우선 추출 (예: '카페온화', [오스테리아])
+        quoted = re.findall(r"['\"‘“\[<「『]([가-힣A-Za-z0-9\s]{2,16})['\"’”\]>」』]", text)
+        # 2. 지역명 바로 뒤에 오는 한글/영문 고유명사 추출 (예: 불당동 라라브레드)
+        after_region = []
+        for rt in region_tokens:
+            if rt:
+                after_region.extend(re.findall(rf"{re.escape(rt)}\s+([가-힣A-Za-z0-9]{{2,12}})", text))
+
+        seen_in_post: set[str] = set()
+        for raw in quoted + after_region:
+            cleaned = re.sub(r"\s+", " ", raw).strip()
+            norm = normalize_name(cleaned)
+            if len(norm) < 2 or len(norm) > 15:
+                continue
+            if cleaned in stop_words or norm in stop_words:
+                continue
+            if norm not in seen_in_post:
+                seen_in_post.add(norm)
+                counter[cleaned] += 1
+
+    # 2회 이상 복수 블로거가 언급한 곳만 상위 15개 반환
+    return [(name, cnt) for name, cnt in counter.most_common(15) if cnt >= 2]
+
+
+async def collect_blog_mentions_domestic(
+    *,
+    client: httpx.Client,
+    base_url: str,
+    trip_id: int,
+    region: str,
+    theme: str = "데이트 맛집",
+    max_posts: int = 30,
+    headless: bool = False,
+) -> list[dict]:
+    """네이버 모바일 블로그 '내돈내산' 검색 결과에서 반복 언급된 매장을 찾아 카카오 좌표와 결합한다."""
+    query = f"{region} {theme} 내돈내산".strip()
+    post_texts: list[str] = []
+
+    async with async_playwright() as p:
+        browser = await launch_available_browser(p, headless=headless)
+        context = await browser.new_context(viewport={"width": 430, "height": 900}, locale="ko-KR")
+        page = await context.new_page()
+        try:
+            url = f"https://naver.com{quote(query)}"
+            await page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            await page.wait_for_timeout(2000)
+
+            for _ in range(4):
+                await page.mouse.wheel(0, 1800)
+                await page.wait_for_timeout(700)
+
+            post_texts = await page.evaluate(
+                """(limit) => {
+                    const blocks = Array.from(document.querySelectorAll('.bx, .view_wrap, li[data-cr-area]'));
+                    return blocks
+                        .map(el => (el.innerText || '').trim())
+                        .filter(t => t.length > 20)
+                        .slice(0, limit);
+                }""",
+                max_posts,
+            )
+            console.print(f"[green]✓ 블로그 포스팅 스캔 완료:[/green] {len(post_texts)}건 분석")
+        except Exception as exc:
+            console.print(f"[yellow]! 블로그 스캔 오류 ({exc})[/yellow]")
+        finally:
+            await page.close()
+            await browser.close()
+
+    region_tokens = [t.strip() for t in region.split() if len(t.strip()) >= 2]
+    frequent_names = extract_candidate_names_from_texts(post_texts, region_tokens)
+
+    if not frequent_names:
+        console.print("[yellow]! 2회 이상 중복 언급된 매장명을 찾지 못했습니다.[/yellow]")
+        return []
+
+    console.print("[dim]추출된 고빈도 매장명을 카카오 로컬 API로 실존 검증 및 좌표 매칭 중...[/dim]")
+    candidates: list[dict] = []
+    seen_ids: set[str] = set()
+
+    for raw_name, mention_count in frequent_names:
+        matches = fetch_kakao_places_via_server(client, base_url, trip_id, f"{region} {raw_name}".strip())
+        if not matches:
+            continue
+
+        top = matches[0]
+        ext_id = str(top["external_place_id"])
+        if ext_id in seen_ids:
+            continue
+        seen_ids.add(ext_id)
+
+        memo = (
+            f"[🗣️ 블로그 {mention_count}회 언급 (내돈내산 검증)] (검색어: {query})\n"
+            f"📍 {top.get('address') or '주소 미확인'}"
+        )
+        candidates.append(
+            {
+                "provider": "kakao",
+                "external_place_id": ext_id[:255],
+                "name": top["name"][:200],
+                "address": (top.get("address") or "")[:500] or None,
+                "latitude": top.get("latitude"),
+                "longitude": top.get("longitude"),
+                "category": (top.get("category") or "음식점/카페")[:100],
+                "map_url": clean_http_url(top.get("map_url")),
+                "source_url": clean_http_url(top.get("source_url")),
+                "memo": memo[:1900],
+            }
+        )
+
+    return candidates
+
 
 if __name__ == "__main__":
     console.print("[green]✓ scrapers.py 딥 스크래핑 버전 문법 정상![/green]")

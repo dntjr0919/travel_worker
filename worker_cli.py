@@ -407,18 +407,20 @@ def main() -> None:
             choices=[
                 "1. 데이트 코스 멀티 키워드 한방 수집 + 딥 스크래핑",
                 "2. 단일 키워드 직접 검색 수집 + 딥 스크래핑",
-                "3. 저장된 후보들로 외부 LLM 코스 프롬프트 생성 및 클립보드 복사",
-                "4. 클립보드 외부 LLM JSON 정화 및 서버 일정 바로 등록",
-                "5. 계정 변경 / 로그아웃",
-                "6. 종료",
+                "3. 네이버 블로그 '내돈내산' 고빈도 핫플 역추적 수집",
+                "4. 저장된 후보들로 외부 LLM 코스 프롬프트 생성 및 클립보드 복사",
+                "5. 클립보드 외부 LLM JSON 정화 및 서버 일정 바로 등록",
+                "6. 계정 변경 / 로그아웃",
+                "7. 종료",
             ],
         ).ask()
 
-        if not action or action.startswith("6"):
+
+        if not action or action.startswith("7"):
             console.print("[dim]워커를 종료합니다.[/dim]")
             break
 
-        if action.startswith("5"):
+        if action.startswith("6"):
             cfg["session_cookie"] = ""
             save_config(cfg)
             client, user = create_authenticated_client(cfg)
@@ -430,16 +432,32 @@ def main() -> None:
             continue
 
         if action.startswith("3"):
-            generate_and_copy_llm_prompt(client, base_url, trip)
+            default_region = trip.get("destination") or "불당동"
+            region = questionary.text("분석할 지역명 (예: 불당동, 성성동, 성수동):", default=default_region).ask()
+            theme = questionary.text("검색 테마 (예: 데이트 맛집, 디저트 카페, 분위기 술집):", default="데이트 맛집").ask()
+            headless = questionary.confirm("브라우저 창을 숨기고(Headless) 실행할까요?", default=False).ask()
+            if region:
+                console.print(f"\n[bold cyan]▶ '{region} {theme} 내돈내산' 블로그 빈도 분석 시작...[/bold cyan]")
+                candidates = asyncio.run(
+                    scrapers.collect_blog_mentions_domestic(
+                        client=client,
+                        base_url=base_url,
+                        trip_id=trip["id"],
+                        region=region,
+                        theme=theme or "데이트 맛집",
+                        headless=bool(headless),
+                    )
+                )
+                preview_and_upload(client, base_url, trip, candidates)
             continue
 
         if action.startswith("4"):
-            clean_and_import_clipboard_json(client, base_url, trip)
+            generate_and_copy_llm_prompt(client, base_url, trip)
             continue
 
-        default_region = trip.get("destination") or "불당동"
-        trip_dates = (trip.get("start_date"), trip.get("end_date"))
-        headless = questionary.confirm("브라우저 창을 숨기고(Headless) 실행할까요?", default=False).ask()
+        if action.startswith("5"):
+            clean_and_import_clipboard_json(client, base_url, trip)
+            continue
 
         if action.startswith("1"):
             region = questionary.text("데이트 지역명 입력 (예: 불당동, 성성동, 성수동):", default=default_region).ask()
