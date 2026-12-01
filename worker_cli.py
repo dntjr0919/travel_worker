@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 import httpx
+import playwright  # PyInstaller 번들 누락 방지
 import questionary
 from rich.console import Console
 from rich.panel import Panel
@@ -14,19 +16,31 @@ from rich.table import Table
 
 console = Console()
 
+APP_VERSION = "v0.1.0"
+GITHUB_REPO = "dntjr0919/travel_worker"
 BASE_DIR = (
     Path(sys.executable).parent
     if getattr(sys, "frozen", False)
     else Path(__file__).resolve().parent
 )
 CONFIG_PATH = BASE_DIR / "config.json"
-APP_VERSION = "v0.1.0"
-GITHUB_REPO = "dntjr0919/travel_worker"
 DEFAULT_SERVER_URL = "https://duckdns.org"
 DEFAULT_SCRAPER_RAW_URL = f"https://githubusercontent.com{GITHUB_REPO}/main/scrapers.py"
 
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
+
+
+def copy_to_clipboard(text: str) -> bool:
+    try:
+        subprocess.run(
+            ["clip"],
+            input=text.encode("utf-16le"),
+            check=True,
+        )
+        return True
+    except Exception:
+        return False
 
 
 def load_config() -> dict:
@@ -89,8 +103,6 @@ def update_scrapers_if_configured(cfg: dict) -> None:
                 console.print("[green]✓ 최신 scrapers.py 자동 패치 완료![/green]")
     except Exception as exc:
         console.print(f"[yellow]! 스크립트 원격 확인 생략 ({exc})[/yellow]")
-
-
 def create_authenticated_client(cfg: dict) -> tuple[httpx.Client, dict]:
     base_url = (cfg.get("base_url") or DEFAULT_SERVER_URL).rstrip("/")
     client = httpx.Client(timeout=15.0, follow_redirects=True)
@@ -127,6 +139,8 @@ def create_authenticated_client(cfg: dict) -> tuple[httpx.Client, dict]:
     cfg["session_cookie"] = client.cookies.get("session") or ""
     save_config(cfg)
     return client, login_res.json()
+
+
 def select_trip(client: httpx.Client, base_url: str) -> dict | None:
     res = client.get(f"{base_url}/api/trips")
     if res.status_code != 200:
@@ -145,40 +159,94 @@ def select_trip(client: httpx.Client, base_url: str) -> dict | None:
         )
         for t in trips
     ]
-    return questionary.select("후보를 수집할 데이트/여행 선택:", choices=choices).ask()
+    return questionary.select("대상 데이트/여행 계획을 선택하세요:", choices=choices).ask()
 
 
+def generate_and_copy_llm_prompt(client: httpx.Client, base_url: str, trip: dict) -> None:
+    res = client.get(f"{base_url}/api/trips/{trip['id']}/place-candidates")
+    if res.status_code != 200:
+        console.print("[red]장소 후보 목록을 불러오지 못했습니다.[/red]")
+        return
+
+    candidates = res.json()
+    if not candidates:
+        console.print("[yellow]저장된 장소 후보가 없습니다. 먼저 수집해서 후보를 올려주세요.[/yellow]")
+        return
+
+    extra_req = questionary.text(
+        "외부 LLM에 추가할 데이트 조건 (없으면 엔터):",
+        default="동선이 겹치지 않게 점심 -> 디저트 카페 -> 산책/놀거리 -> 저녁 순으로 짜주고, 휴무일 경고가 있는 곳은 피해줘.",
+    ).ask()
+
+    candidate_lines = []
+    for idx, c in enumerate(candidates, 1):
+        coord = f"({c['latitude']}, {c['longitude']})" if c.get("latitude") and c.get("longitude") else "좌표없음"
+        memo_flat = (c.get("memo") or "").replace("\n", " | ")
+        url = c.get("map_url") or ""
+        candidate_lines.append(
+            f"{idx}. {c['name']} | 카테고리: {c.get('category') or '기타'} | 주소: {c.get('address') or '-'} | 좌표: {coord} | 지도URL: {url} | 상세정보: {memo_flat}"
+        )
+
+    prompt = "\n".join(
+        [
+            "아래 [저장된 장소 후보 목록]의 실제 위치 좌표와 영업시간·휴무일 정보를 우선 활용하여 최적의 데이트·여행 일정 JSON을 만들어 주세요.",
+            f"여행 정보: 제목='{trip['title']}', 목적지='{trip.get('destination') or ''}', 기간='{trip['start_date']} ~ {trip['end_date']}'",
+            f"추가 요청사항: {extra_req or '없음'}",
+            "",
+            "[저장된 장소 후보 목록]",
+            *candidate_lines,
+            "",
+            "출력 규칙:",
+            '- 설명이나 마크다운 코드 펜스 없이 {"version":1,"items":[...]} 형태의 순수 JSON 객체 하나만 출력하세요.',
+            '- 각 항목은 date(YYYY-MM-DD), start_time(HH:MM), end_time(HH:MM), title(1~120자), memo(이동 팁/추천 메뉴 등), place_name(후보 상호명 그대로), place_url(후보의 지도URL 또는 빈 문자열) 키만 사용하세요.',
+            "- 답변에, [2] 같은 출처 각주 번호를 절대 넣지 마세요.",
+        ]
+    )
+
+    if copy_to_clipboard(prompt):
+        console.print(
+            Panel(
+                f"[bold green]✓ 총 {len(candidates)}개 후보 정보가 담긴 코스 생성 프롬프트를 클립보드에 복사했습니다![/bold green]\n"
+                f"이제 Perplexity / ChatGPT / Gemini에 그대로 붙여넣기(Ctrl+V)한 뒤,\n"
+                f"나온 JSON 결과를 [cyan]{base_url}/trips/{trip['id']}[/cyan] 의 [여행 도구 > AI 일정 > 외부 LLM JSON 일정 가져오기]에 붙여넣으세요.",
+                title="외부 LLM 프롬프트 복사 완료",
+            )
+        )
+    else:
+        console.print("[yellow]! 클립보드 자동 복사에 실패했습니다. 아래 텍스트를 직접 복사하세요:[/yellow]\n")
+        console.print(prompt)
 def preview_and_upload(
     client: httpx.Client,
     base_url: str,
-    trip_id: int,
+    trip: dict,
     candidates: list[dict],
 ) -> None:
     if not candidates:
         console.print("[yellow]수집된 장소 후보가 없습니다.[/yellow]")
         return
 
-    table = Table(title=f"정제된 장소 후보 ({len(candidates)}건)")
+    trip_id = trip["id"]
+    table = Table(title=f"딥 스크래핑 정제 결과 ({len(candidates)}건)")
     table.add_column("번호", justify="right", width=4)
-    table.add_column("장소명", style="bold", width=22)
-    table.add_column("카테고리", width=12)
-    table.add_column("좌표", justify="center", width=6)
-    table.add_column("요약 메모")
+    table.add_column("장소명", style="bold", width=20)
+    table.add_column("카테고리", width=10)
+    table.add_column("좌표", justify="center", width=5)
+    table.add_column("영업시간·휴무일·평점 요약")
 
     for idx, c in enumerate(candidates, 1):
         coord_ok = "O" if (c.get("latitude") and c.get("longitude")) else "X"
-        first_memo = (c.get("memo") or "").replace("\n", " | ")[:65]
+        first_memo = (c.get("memo") or "").replace("\n", " | ")[:75]
         table.add_row(str(idx), c["name"], c.get("category") or "-", coord_ok, first_memo)
 
     console.print(table)
 
     selected = questionary.checkbox(
-        "업로드할 항목 선택 (스페이스바 체크/해제, 엔터 확정):",
+        "서버 [장소 후보 보관함]에 업로드할 항목을 선택하세요 (휴무일 주의 항목은 기본 해제됨):",
         choices=[
             questionary.Choice(
-                title=f"{c['name']} ({c.get('address') or '주소 미확인'})",
+                title=f"{c['name']} ({c.get('address') or '주소 미확인'}) {'[⚠️휴무주의]' if '⚠️' in (c.get('memo') or '') else ''}",
                 value=c,
-                checked=True,
+                checked=("⚠️" not in (c.get("memo") or "")),
             )
             for c in candidates
         ],
@@ -208,6 +276,11 @@ def preview_and_upload(
             title="업로드 완료",
         )
     )
+
+    if questionary.confirm("방금 올린 후보들을 포함해 외부 LLM용 코스 프롬프트를 바로 복사할까요?", default=True).ask():
+        generate_and_copy_llm_prompt(client, base_url, trip)
+
+
 def main() -> None:
     console.print(Panel.fit(f"[bold teal]Travel Planner 수집 워커 ({APP_VERSION})[/bold teal]"))
     check_app_release()
@@ -229,18 +302,19 @@ def main() -> None:
         action = questionary.select(
             "원하는 작업을 선택하세요:",
             choices=[
-                "1. 데이트 코스 멀티 키워드 한방 수집 (식당 + 카페 + 놀거리)",
-                "2. 단일 키워드 직접 검색 수집",
-                "3. 계정 변경 / 로그아웃",
-                "4. 종료",
+                "1. 데이트 코스 멀티 키워드 한방 수집 + 딥 스크래핑",
+                "2. 단일 키워드 직접 검색 수집 + 딥 스크래핑",
+                "3. 저장된 후보들로 외부 LLM 코스 프롬프트 생성 및 클립보드 복사",
+                "4. 계정 변경 / 로그아웃",
+                "5. 종료",
             ],
         ).ask()
 
-        if not action or action.startswith("4"):
+        if not action or action.startswith("5"):
             console.print("[dim]워커를 종료합니다.[/dim]")
             break
 
-        if action.startswith("3"):
+        if action.startswith("4"):
             cfg["session_cookie"] = ""
             save_config(cfg)
             client, user = create_authenticated_client(cfg)
@@ -251,17 +325,16 @@ def main() -> None:
         if not trip:
             continue
 
+        if action.startswith("3"):
+            generate_and_copy_llm_prompt(client, base_url, trip)
+            continue
+
         default_region = trip.get("destination") or "불당동"
-        headless = questionary.confirm(
-            "브라우저 창을 숨기고(Headless) 실행할까요?",
-            default=False,
-        ).ask()
+        trip_dates = (trip.get("start_date"), trip.get("end_date"))
+        headless = questionary.confirm("브라우저 창을 숨기고(Headless) 실행할까요?", default=False).ask()
 
         if action.startswith("1"):
-            region = questionary.text(
-                "데이트 지역명 입력 (예: 불당동, 성성동, 성수동):",
-                default=default_region,
-            ).ask()
+            region = questionary.text("데이트 지역명 입력 (예: 불당동, 성성동, 성수동):", default=default_region).ask()
             if not region:
                 continue
 
@@ -276,32 +349,34 @@ def main() -> None:
             ).ask()
 
             for q in presets or []:
-                console.print(f"\n[bold cyan]▶ '{q}' 수집 시작...[/bold cyan]")
+                console.print(f"\n[bold cyan]▶ '{q}' 딥 스크래핑 수집 시작...[/bold cyan]")
                 candidates = asyncio.run(
                     scrapers.collect_and_merge_domestic(
                         client=client,
                         base_url=base_url,
                         trip_id=trip["id"],
                         query=q,
+                        trip_dates=trip_dates,
                         headless=bool(headless),
                     )
                 )
-                preview_and_upload(client, base_url, trip["id"], candidates)
+                preview_and_upload(client, base_url, trip, candidates)
 
         elif action.startswith("2"):
             query = questionary.text("수집할 검색어 입력:", default=f"{default_region} 맛집").ask()
             if query:
-                console.print(f"\n[bold cyan]▶ '{query}' 수집 시작...[/bold cyan]")
+                console.print(f"\n[bold cyan]▶ '{query}' 딥 스크래핑 수집 시작...[/bold cyan]")
                 candidates = asyncio.run(
                     scrapers.collect_and_merge_domestic(
                         client=client,
                         base_url=base_url,
                         trip_id=trip["id"],
                         query=query,
+                        trip_dates=trip_dates,
                         headless=bool(headless),
                     )
                 )
-                preview_and_upload(client, base_url, trip["id"], candidates)
+                preview_and_upload(client, base_url, trip, candidates)
 
 
 if __name__ == "__main__":
@@ -313,4 +388,3 @@ if __name__ == "__main__":
         console.print(f"\n[bold red]오류 발생:[/bold red] {exc}")
         if getattr(sys, "frozen", False):
             input("\n엔터 키를 누르면 창이 닫힙니다...")
-

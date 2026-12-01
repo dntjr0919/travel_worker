@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+from datetime import date, timedelta
 from urllib.parse import quote
 
 import httpx
@@ -10,6 +11,7 @@ from playwright.async_api import async_playwright
 from rich.console import Console
 
 console = Console()
+WEEKDAY_NAMES = ("월", "화", "수", "목", "금", "토", "일")
 
 
 def clean_http_url(url: str | None) -> str | None:
@@ -19,6 +21,24 @@ def clean_http_url(url: str | None) -> str | None:
     if trimmed.startswith("https://") or trimmed.startswith("http://"):
         return trimmed
     return None
+
+
+def get_trip_weekdays(start_date_str: str | None, end_date_str: str | None) -> list[str]:
+    if not start_date_str:
+        return []
+    try:
+        start_d = date.fromisoformat(start_date_str[:10])
+        end_d = date.fromisoformat((end_date_str or start_date_str)[:10])
+        days: list[str] = []
+        cur = start_d
+        while cur <= end_d and len(days) < 14:
+            wd = WEEKDAY_NAMES[cur.weekday()]
+            if wd not in days:
+                days.append(wd)
+            cur += timedelta(days=1)
+        return days
+    except Exception:
+        return []
 
 
 async def launch_available_browser(playwright, headless: bool = False):
@@ -36,6 +56,57 @@ def normalize_name(name: str) -> str:
     return re.sub(r"\s+", "", cleaned).lower()
 
 
+async def enrich_naver_place_detail(context, place_id: str) -> dict:
+    """네이버 플레이스 모바일 상세 페이지에서 영업시간, 휴무일, 편의시설, 대표메뉴를 추출한다."""
+    page = await context.new_page()
+    info = {"hours": "", "closed_days": "", "amenities": "", "menus": ""}
+    try:
+        url = f"https://naver.com{place_id}/home"
+        await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+        await page.wait_for_timeout(1500)
+
+        data = await page.evaluate(
+            """() => {
+                const bodyText = document.body.innerText || '';
+                const lines = bodyText.split('\\n').map(s => s.trim()).filter(Boolean);
+
+                let hours = '';
+                let closed = '';
+                for (let i = 0; i < lines.length; i++) {
+                    const line = lines[i];
+                    if (!hours && (line.includes('영업 중') || line.includes('영업 종료') || line.includes('곧 영업') || line.includes('브레이크타임'))) {
+                        hours = lines.slice(i, i + 3).join(' / ');
+                    }
+                    if (!closed && (line.includes('정기휴무') || line.includes('휴무일'))) {
+                        closed = line;
+                    }
+                }
+
+                const amenityKeywords = ['주차', '예약', '단체', '포장', '무선 인터넷', '반려동물', '콜키지'];
+                const foundAmenities = amenityKeywords.filter(k => bodyText.includes(k));
+
+                const menuItems = [];
+                for (let i = 0; i < lines.length - 1; i++) {
+                    if (/^[0-9,]{4,8}원$/.test(lines[i + 1]) && lines[i].length <= 25) {
+                        menuItems.append(`${lines[i]}(${lines[i + 1]})`);
+                        if (menuItems.length >= 3) break;
+                    }
+                }
+
+                return {
+                    hours: hours.slice(0, 120),
+                    closed_days: closed.slice(0, 80),
+                    amenities: foundAmenities.join(', '),
+                    menus: menuItems.join(', ')
+                };
+            }"""
+        )
+        info.update(data)
+    except Exception:
+        pass
+    finally:
+        await page.close()
+    return info
 async def scrape_naver_mobile(context, query: str, max_items: int = 15) -> list[dict]:
     page = await context.new_page()
     results: list[dict] = []
@@ -53,7 +124,7 @@ async def scrape_naver_mobile(context, query: str, max_items: int = 15) -> list[
                 const links = document.querySelectorAll('a[href*="/place/"], a[href*="/restaurant/"], a[href*="/cafe/"]');
                 for (const a of links) {
                     const m = a.href.match(/\\/(?:place|restaurant|cafe)\\/(\\d+)/);
-                    const id = m ? m[1] : '';
+                    const id = m ? m : '';
                     if (!id || seen.has(id)) continue;
                     const li = a.closest('li') || a.parentElement?.parentElement;
                     if (!li) continue;
@@ -69,8 +140,8 @@ async def scrape_naver_mobile(context, query: str, max_items: int = 15) -> list[
                         external_id: id,
                         name: name,
                         category: catEl ? catEl.textContent.trim() : '',
-                        rating: rMatch ? rMatch[1] : '',
-                        reviews: rvMatch ? rvMatch[1] : '',
+                        rating: rMatch ? rMatch : '',
+                        reviews: rvMatch ? rvMatch : '',
                         source_url: `https://naver.com{id}/home`
                     });
                     if (items.length >= maxItems) break;
@@ -80,12 +151,14 @@ async def scrape_naver_mobile(context, query: str, max_items: int = 15) -> list[
             max_items,
         )
         results.extend(raw_items)
-        console.print(f"[green]✓ 네이버 플레이스 수집:[/green] {len(results)}건")
+        console.print(f"[green]✓ 네이버 플레이스 목록 수집:[/green] {len(results)}건")
     except Exception as exc:
         console.print(f"[yellow]! 네이버 수집 건너뜀 ({exc})[/yellow]")
     finally:
         await page.close()
     return results
+
+
 async def scrape_diningcode(context, query: str, max_items: int = 15) -> list[dict]:
     page = await context.new_page()
     results: list[dict] = []
@@ -102,18 +175,18 @@ async def scrape_diningcode(context, query: str, max_items: int = 15) -> list[di
                     const a = el.tagName === 'A' ? el : el.querySelector('a[href*="profile.php?rid="]');
                     const href = a ? a.href : '';
                     const rm = href.match(/rid=([A-Za-z0-9]+)/);
-                    const rid = rm ? rm[1] : '';
+                    const rid = rm ? rm : '';
                     if (rid && seen.has(rid)) continue;
                     const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
                     if (!lines.length) continue;
-                    const rawName = lines[0].replace(/^\\d+\\.\\s*/, '').trim();
+                    const rawName = lines.replace(/^\\d+\\.\\s*/, '').trim();
                     if (!rawName) continue;
                     if (rid) seen.add(rid);
                     const sm = (el.innerText || '').match(/([0-9]{2}점|[0-9]\\.[0-9])/);
                     items.push({
                         external_id: rid || rawName,
                         name: rawName,
-                        score: sm ? sm[1] : '',
+                        score: sm ? sm : '',
                         tags: lines.slice(1, 4).join(', '),
                         source_url: href || 'https://diningcode.com'
                     });
@@ -124,7 +197,7 @@ async def scrape_diningcode(context, query: str, max_items: int = 15) -> list[di
             max_items,
         )
         results.extend(raw_items)
-        console.print(f"[green]✓ 다이닝코드 수집:[/green] {len(results)}건")
+        console.print(f"[green]✓ 다이닝코드 목록 수집:[/green] {len(results)}건")
     except Exception as exc:
         console.print(f"[yellow]! 다이닝코드 수집 건너뜀 ({exc})[/yellow]")
     finally:
@@ -148,19 +221,21 @@ def fetch_kakao_places_via_server(
     except Exception:
         pass
     return []
-
-
 async def collect_and_merge_domestic(
     *,
     client: httpx.Client,
     base_url: str,
     trip_id: int,
     query: str,
-    max_items: int = 15,
+    trip_dates: tuple[str, str] | None = None,
+    max_items: int = 12,
+    deep_scrape_limit: int = 6,
     headless: bool = False,
 ) -> list[dict]:
     kakao_base = fetch_kakao_places_via_server(client, base_url, trip_id, query)
     console.print(f"[green]✓ 서버 카카오 검색:[/green] {len(kakao_base)}건")
+
+    target_weekdays = get_trip_weekdays(*(trip_dates or (None, None)))
 
     async with async_playwright() as p:
         browser = await launch_available_browser(p, headless=headless)
@@ -169,6 +244,17 @@ async def collect_and_merge_domestic(
             scrape_naver_mobile(context, query, max_items=max_items),
             scrape_diningcode(context, query, max_items=max_items),
         )
+
+        # 상위 네이버 후보들의 상세 페이지(영업시간·휴무일·주차·메뉴) 딥 스크래핑
+        top_naver = naver_items[:deep_scrape_limit]
+        if top_naver:
+            console.print(f"[dim]상위 {len(top_naver)}곳 상세 정보(영업시간·휴무일·메뉴) 딥 스크래핑 중...[/dim]")
+            details = await asyncio.gather(
+                *(enrich_naver_place_detail(context, item["external_id"]) for item in top_naver)
+            )
+            for item, detail in zip(top_naver, details):
+                item["detail"] = detail
+
         await browser.close()
 
     merged: dict[str, dict] = {}
@@ -188,7 +274,9 @@ async def collect_and_merge_domestic(
             "source_url": clean_http_url(k.get("source_url")),
             "sources": ["카카오맵"],
             "notes": [],
+            "closed_warning": "",
         }
+
     for n in naver_items:
         key = normalize_name(n.get("name", ""))
         if not key:
@@ -200,10 +288,32 @@ async def collect_and_merge_domestic(
             parts.append(f"리뷰 {n['reviews']}")
         note_str = " / ".join(parts)
 
+        detail = n.get("detail") or {}
+        detail_lines: list[str] = []
+        if detail.get("hours"):
+            detail_lines.append(f"🕒 {detail['hours']}")
+        if detail.get("closed_days"):
+            detail_lines.append(f"🚫 휴무: {detail['closed_days']}")
+        if detail.get("amenities"):
+            detail_lines.append(f"✨ 편의: {detail['amenities']}")
+        if detail.get("menus"):
+            detail_lines.append(f"🍴 메뉴: {detail['menus']}")
+
+        # 여행 날짜 요일과 휴무일 충돌 검사
+        closed_warn = ""
+        closed_txt = detail.get("closed_days", "")
+        if closed_txt and target_weekdays:
+            matched_days = [wd for wd in target_weekdays if f"{wd}요일" in closed_txt or f"매주 {wd}" in closed_txt]
+            if matched_days:
+                closed_warn = f"⚠️ [{','.join(matched_days)}요일 휴무 주의]"
+
         if key in merged:
             merged[key]["sources"].append("네이버")
             if note_str:
                 merged[key]["notes"].append(note_str)
+            merged[key]["notes"].extend(detail_lines)
+            if closed_warn:
+                merged[key]["closed_warning"] = closed_warn
             if not merged[key].get("source_url"):
                 merged[key]["source_url"] = clean_http_url(n.get("source_url"))
         else:
@@ -218,7 +328,8 @@ async def collect_and_merge_domestic(
                 "map_url": f"https://naver.com{quote(n['name'])}",
                 "source_url": clean_http_url(n.get("source_url")),
                 "sources": ["네이버"],
-                "notes": [note_str] if note_str else [],
+                "notes": ([note_str] if note_str else []) + detail_lines,
+                "closed_warning": closed_warn,
             }
 
     for d in dc_items:
@@ -246,11 +357,11 @@ async def collect_and_merge_domestic(
                 "source_url": clean_http_url(d.get("source_url")),
                 "sources": ["다이닝코드"],
                 "notes": [dc_note],
+                "closed_warning": "",
             }
 
-    console.print("[dim]누락 좌표를 카카오 검색으로 보정 중...[/dim]")
     tokens = query.strip().split()
-    region_hint = tokens[0] if tokens else ""
+    region_hint = tokens if tokens else ""
 
     final_candidates: list[dict] = []
     for item in merged.values():
@@ -259,7 +370,7 @@ async def collect_and_merge_domestic(
                 client, base_url, trip_id, f"{region_hint} {item['name']}".strip()
             )
             if matches:
-                top = matches[0]
+                top = matches
                 item["latitude"] = top.get("latitude")
                 item["longitude"] = top.get("longitude")
                 item["address"] = item["address"] or top.get("address")
@@ -268,8 +379,9 @@ async def collect_and_merge_domestic(
                     item["map_url"] = clean_http_url(top.get("map_url"))
 
         uniq = list(dict.fromkeys(item["sources"]))
-        badge = f"🔥 복수 추천({'+'.join(uniq)})" if len(uniq) >= 2 else f"출처: {uniq[0]}"
-        memo_lines = [f"[{badge}] (검색어: {query})"] + item["notes"]
+        badge = f"🔥 복수 추천({'+'.join(uniq)})" if len(uniq) >= 2 else f"출처: {uniq}"
+        header = f"{item['closed_warning']} [{badge}] (검색어: {query})".strip()
+        memo_lines = [header] + item["notes"]
 
         final_candidates.append(
             {
@@ -286,12 +398,15 @@ async def collect_and_merge_domestic(
             }
         )
 
-    final_candidates.sort(key=lambda x: ("🔥" not in (x["memo"] or ""), x["latitude"] is None))
+    final_candidates.sort(
+        key=lambda x: (
+            "⚠️" in (x["memo"] or ""),
+            "🔥" not in (x["memo"] or ""),
+            x["latitude"] is None,
+        )
+    )
     return final_candidates
 
 
 if __name__ == "__main__":
-    console.print("[green]✓ scrapers.py 문법 정상![/green]")
-# === END OF scrapers.py ===
-
-
+    console.print("[green]✓ scrapers.py 딥 스크래핑 버전 문법 정상![/green]")
