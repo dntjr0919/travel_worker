@@ -659,9 +659,8 @@ def main() -> None:
     console.print(Panel.fit(f"[bold teal]Travel Planner 수집 워커 ({APP_VERSION})[/bold teal]"))
     cfg = load_config()
 
-    # 버전 확인과 스크립트 패치를 백그라운드로 돌려 시작 지연 0초로 단축
-    threading.Thread(target=check_app_release, daemon=True).start()
     threading.Thread(target=update_scrapers_if_configured, args=(cfg,), daemon=True).start()
+    check_and_auto_update_release()
 
     client, user = create_authenticated_client(cfg)
     base_url = cfg["base_url"]
