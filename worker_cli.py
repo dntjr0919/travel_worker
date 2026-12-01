@@ -169,7 +169,10 @@ def build_route_itinerary_from_candidates(
         console.print("[yellow]동선을 짜려면 저장된 장소 후보가 최소 2개 이상 필요합니다.[/yellow]")
         return
 
-    # 1. 방문할 장소들 선택 및 순서 지정
+    is_domestic = (trip.get("timezone") or "Asia/Seoul") == "Asia/Seoul"
+    engine_label = "네이버지도 (국내)" if is_domestic else "Google Maps (해외)"
+    console.print(f"[dim]감지된 길찾기 엔진: {engine_label}[/dim]")
+
     selected_places: list[dict] = []
     remaining = list(candidates)
 
@@ -183,14 +186,14 @@ def build_route_itinerary_from_candidates(
             for c in remaining
         ]
         if len(selected_places) >= 2:
-            choices.insert(0, questionary.Choice(title="✅ [순서 선택 완료 - 길찾기 계산 시작]", value=None))
+            choices.insert(0, questionary.Choice(title="✅ [순서 선택 완료 - 길찾기 계산 시작]", value="__DONE__"))
 
         picked = questionary.select(
             f"{step}번째로 방문할 장소를 선택하세요 (현재 {len(selected_places)}곳 선택됨):",
             choices=choices,
         ).ask()
 
-        if picked is None:
+        if not picked or picked == "__DONE__" or not isinstance(picked, dict):
             break
         selected_places.append(picked)
         remaining = [c for c in remaining if c["id"] != picked["id"]]
@@ -199,38 +202,51 @@ def build_route_itinerary_from_candidates(
         console.print("[dim]최소 2곳 이상 선택해야 합니다.[/dim]")
         return
 
-    # 2. 날짜, 시작 시각, 이동 수단 입력
-    target_date = questionary.text(
-        "일정 날짜 (YYYY-MM-DD):",
-        default=str(trip.get("start_date") or ""),
-    ).ask()
-    start_time_str = questionary.text(
-        "첫 장소 도착(시작) 시각 (HH:MM):",
-        default="12:00",
-    ).ask()
-    mode = questionary.select(
-        "기본 이동 수단을 선택하세요:",
+    target_date = questionary.text("일정 날짜 (YYYY-MM-DD):", default=str(trip.get("start_date") or "")).ask()
+    start_time_str = questionary.text("첫 장소 도착(시작) 시각 (HH:MM):", default="12:00").ask()
+
+    mode_choice = questionary.select(
+        "교통수단 적용 방식을 선택하세요:",
         choices=[
-            questionary.Choice("🚌 대중교통 (버스/지하철 + 초근거리 자동 도보)", value="transit"),
-            questionary.Choice("🚗 자동차 (자차/택시 예상 시간)", value="car"),
-            questionary.Choice("🚶 도보 중심", value="walk"),
+            questionary.Choice("🔀 구간별로 각각 다르게 혼합 선택 (예: 대중교통 + 도보)", value="mixed"),
+            questionary.Choice("🚌 전 구간 대중교통 통일", value="transit"),
+            questionary.Choice("🚗 전 구간 자동차 통일", value="car"),
+            questionary.Choice("🚶 전 구간 도보 통일", value="walk"),
         ],
     ).ask()
-    headless = questionary.confirm("길찾기 브라우저 창을 숨기고(Headless) 실행할까요?", default=True).ask()
 
-    if not target_date or not start_time_str or not mode:
+    if not target_date or not start_time_str or not mode_choice:
         return
 
-    # 3. Playwright 네이버지도 다중 수단 길찾기 실행
+    leg_count = len(selected_places) - 1
+    leg_modes: list[str] = []
+    if mode_choice == "mixed":
+        for i in range(leg_count):
+            o_name = selected_places[i]["name"]
+            d_name = selected_places[i + 1]["name"]
+            m = questionary.select(
+                f"구간 {i + 1} ({o_name} → {d_name}) 이동 수단:",
+                choices=[
+                    questionary.Choice("🚌 대중교통", value="transit"),
+                    questionary.Choice("🚶 도보", value="walk"),
+                    questionary.Choice("🚗 자동차", value="car"),
+                ],
+            ).ask()
+            leg_modes.append(m or "transit")
+    else:
+        leg_modes = [mode_choice] * leg_count
+
+    headless = questionary.confirm("길찾기 브라우저 창을 숨기고(Headless) 실행할까요?", default=True).ask()
+
     legs = asyncio.run(
-        scrapers_mod.calculate_multi_modal_routes(
+        scrapers_mod.calculate_mixed_routes(
             selected_places,
-            mode=mode,
+            leg_modes=leg_modes,
+            is_domestic=is_domestic,
             headless=bool(headless),
         )
     )
 
-    # 4. 체류 시간 + 이동 시간 반영 타임테이블 자동 조립
     try:
         cur_dt = datetime.strptime(f"{target_date.strip()} {start_time_str.strip()}", "%Y-%m-%d %H:%M")
     except ValueError:
@@ -240,7 +256,7 @@ def build_route_itinerary_from_candidates(
     built_items: list[dict] = []
     for idx, place in enumerate(selected_places):
         cat = (place.get("category") or "").lower()
-        stay_min = 60 if any(k in cat for k in ("카페", "cafe", "디저트")) else 90
+        stay_min = 60 if any(k in cat for k in ("카페", "cafe", "디저트", "bakery")) else 90
         end_dt = cur_dt + timedelta(minutes=stay_min)
 
         memo_parts = []
@@ -266,20 +282,19 @@ def build_route_itinerary_from_candidates(
             }
         )
 
-        # 다음 장소 시작 시각 = 현재 장소 종료 시각 + 다음 구간 이동 시간(5분 단위로 반올림)
         if idx < len(legs):
             move_min = legs[idx]["duration_min"]
             rounded_move = ((move_min + 4) // 5) * 5
             cur_dt = end_dt + timedelta(minutes=max(5, rounded_move))
-    # 5. 생성된 타임테이블 미리보기 및 서버 일괄 등록
-    table = Table(title=f"다중 수단 길찾기 반영 일정 미리보기 ({len(built_items)}건)", expand=True)
+
+    table = Table(title=f"혼합 교통수단 길찾기 반영 일정 미리보기 ({len(built_items)}건)", expand=True)
     table.add_column("순서", justify="right", width=4)
     table.add_column("시간", width=12)
     table.add_column("장소명", style="bold", ratio=1)
     table.add_column("이동 경로 및 메모 요약", ratio=3)
 
     for idx, it in enumerate(built_items, 1):
-        first_line = (it["memo"] or "").replace("\n", " | ")[:80]
+        first_line = (it["memo"] or "").replace("\n", " | ")[:85]
         table.add_row(str(idx), f"{it['start_time']}~{it['end_time']}", it["title"], first_line)
 
     console.print(table)
@@ -300,7 +315,7 @@ def build_route_itinerary_from_candidates(
         count = imp_res.json().get("created_count", len(built_items))
         console.print(
             Panel(
-                f"[bold green]✓ 이동 시간이 반영된 {count}개 일정이 등록되었습니다![/bold green]\n"
+                f"[bold green]✓ 혼합 교통수단 이동 시간이 반영된 {count}개 일정이 등록되었습니다![/bold green]\n"
                 f"웹 확인: {base_url}/trips/{trip['id']}",
                 title="동선 일정 등록 완료",
             )
@@ -605,6 +620,36 @@ def main() -> None:
 
         if action.startswith("6"):
             clean_and_import_clipboard_json(client, base_url, trip)
+            continue
+
+        if action.startswith("1"):
+            region = questionary.text("데이트 지역명 입력 (예: 불당동, 성성동, 성수동):", default=default_region).ask()
+        is_domestic = (trip.get("timezone") or "Asia/Seoul") == "Asia/Seoul"
+        default_region = trip.get("destination") or ("불당동" if is_domestic else "오사카")
+        trip_dates = (trip.get("start_date"), trip.get("end_date"))
+        headless = questionary.confirm("브라우저 창을 숨기고(Headless) 실행할까요?", default=False).ask()
+
+        if not is_domestic:
+            is_japan = (trip.get("timezone") == "Asia/Tokyo") or any(
+                kw in (default_region + trip.get("title", "")) for kw in ("일본", "오사카", "도쿄", "교토", "후쿠오카", "삿포로")
+            )
+            query = questionary.text(
+                f"해외 장소 검색어 입력 ({'일본 타베로그 연동 활성' if is_japan else 'Google Places'}):",
+                default=f"{default_region} 맛집",
+            ).ask()
+            if query:
+                console.print(f"\n[bold cyan]▶ 해외 여행 '{query}' 수집 시작...[/bold cyan]")
+                candidates = asyncio.run(
+                    scrapers.collect_international_places(
+                        client=client,
+                        base_url=base_url,
+                        trip_id=trip["id"],
+                        query=query,
+                        is_japan=is_japan,
+                        headless=bool(headless),
+                    )
+                )
+                preview_and_upload(client, base_url, trip, candidates)
             continue
 
         if action.startswith("1"):

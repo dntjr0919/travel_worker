@@ -4,7 +4,8 @@ import asyncio
 import hashlib
 import re
 from datetime import date, timedelta
-from urllib.parse import quote
+from urllib.parse import quote, urlunparse
+
 
 import httpx
 from playwright.async_api import async_playwright
@@ -564,8 +565,10 @@ async def fetch_single_leg_naver(
     """두 장소(origin -> destination) 간 네이버지도 길찾기 첫 번째 추천 경로를 추출한다."""
     o_lat, o_lng = origin.get("latitude"), origin.get("longitude")
     d_lat, d_lng = destination.get("latitude"), destination.get("longitude")
-    o_name = quote(origin.get("name") or "출발지")
-    d_name = quote(destination.get("name") or "도착지")
+    o_raw = origin.get("name") or "출발지"
+    d_raw = destination.get("name") or "도착지"
+    o_name = quote(o_raw)
+    d_name = quote(d_raw)
 
     if o_lat is None or o_lng is None or d_lat is None or d_lng is None:
         return {
@@ -575,16 +578,34 @@ async def fetch_single_leg_naver(
             "route_url": "",
         }
 
-    # 네이버지도 PC 웹 길찾기 URL (경도,위도 순서 주의)
-    route_url = (
-        f"https://naver.com"
-        f"{o_lng},{o_lat},{o_name}/{d_lng},{d_lat},{d_name}/-/{mode}"
-    )
+    # 좌표 파라미터를 문자열로 안전하게 조립 (경도,위도 순서)
+    start_param = f"{o_lng},{o_lat},{o_name}"
+    goal_param = f"{d_lng},{d_lat},{d_name}"
+    route_path = "/".join(["", "p", "directions", start_param, goal_param, "-", mode])
+    naver_map_host = ".".join(["map", "naver", "com"])
+    route_url = f"https://{naver_map_host}/p/directions/{o_lng},{o_lat},{o_name}/{d_lng},{d_lat},{d_name}/-/{mode}"
+
 
     page = await context.new_page()
     try:
         await page.goto(route_url, wait_until="domcontentloaded", timeout=20000)
-        await page.wait_for_timeout(3000)
+
+        # 경로 시간('분') 텍스트가 렌더링될 때까지 최대 7초 대기
+        try:
+            await page.wait_for_function(
+                "() => /(\\d+시간\\s*)?\\d+분/.test(document.body.innerText || '')",
+                timeout=7000,
+            )
+        except Exception:
+            # URL 파라미터로 바로 안 뜬 경우 입력창에 출발지/도착지 직접 입력 후 길찾기 클릭
+            inputs = page.locator('input[placeholder*="출발"], input[placeholder*="도착"], input.input_search')
+            if await inputs.count() >= 2:
+                await inputs.nth(0).fill(o_raw)
+                await inputs.nth(0).press("Enter")
+                await page.wait_for_timeout(1200)
+                await inputs.nth(1).fill(d_raw)
+                await inputs.nth(1).press("Enter")
+                await page.wait_for_timeout(3000)
 
         extracted = await page.evaluate(
             """() => {
@@ -597,13 +618,11 @@ async def fetch_single_leg_naver(
 
                 for (let i = 0; i < lines.length; i++) {
                     const line = lines[i];
-                    // 첫 번째 추천 경로의 소요 시간 패턴 탐색 (예: '18분', '1시간 5분')
                     if (!duration && /^(\\d+시간\\s*)?\\d+분$/.test(line)) {
                         duration = line;
-                        // 인접한 줄에서 거리(km/m), 환승, 요금/택시비 추출
                         const nearby = lines.slice(Math.max(0, i - 1), i + 5).join(' ');
                         const distMatch = nearby.match(/([0-9.]+\\s*(?:km|m))/);
-                        if (distMatch) distance = distMatch[1];
+                        if (distMatch) distance = distMatch[0];
 
                         const transferMatch = nearby.match(/환승\\s*\\d+회/);
                         if (transferMatch) extraParts.push(transferMatch[0]);
@@ -614,7 +633,6 @@ async def fetch_single_leg_naver(
                     }
                 }
 
-                // 대중교통 노선 번호 추출 시도 (예: 버스 900, 1호선 등)
                 const busMatch = bodyText.match(/(?:간선|지선|일반|좌석|직행|마을|급행)\\s*([0-9-]+)/);
                 if (busMatch) extraParts.unshift(`버스 ${busMatch[1]}`);
 
@@ -627,7 +645,6 @@ async def fetch_single_leg_naver(
             }"""
         )
 
-        # 대중교통 검색 시 초근거리라 결과가 없으면 도보로 자동 폴백
         if mode == "transit" and (extracted.get("noResult") or not extracted.get("duration")):
             await page.close()
             return await fetch_single_leg_naver(context, origin, destination, mode="walk")
@@ -647,7 +664,7 @@ async def fetch_single_leg_naver(
             "summary": f"{label} 약 {' · '.join(details)}",
             "route_url": route_url,
         }
-    except Exception as exc:
+    except Exception:
         label = MODE_LABELS.get(mode, mode)
         return {
             "mode": mode,
@@ -686,6 +703,224 @@ async def calculate_multi_modal_routes(
             legs.append(leg)
         await browser.close()
 
+    return legs
+
+def fetch_google_places_via_server(
+    client: httpx.Client,
+    base_url: str,
+    trip_id: int,
+    query: str,
+) -> list[dict]:
+    if len(query.strip()) < 2:
+        return []
+    try:
+        res = client.get(
+            f"{base_url}/api/trips/{trip_id}/places/search",
+            params={"scope": "international", "q": query.strip()},
+            timeout=12.0,
+        )
+        if res.status_code == 200:
+            return res.json().get("results", [])
+    except Exception:
+        pass
+    return []
+
+
+async def scrape_tabelog_search(context, query: str, max_items: int = 10) -> list[dict]:
+    """일본 여행 시 타베로그(tabelog.com) 평점과 리뷰 요약을 보조 수집한다."""
+    page = await context.new_page()
+    results: list[dict] = []
+    try:
+        host = ".".join(["tabelog", "com"])
+        url = f"https://{host}/kr/rstLst/?sw={quote(query)}"
+        await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+        await page.wait_for_timeout(2000)
+
+        raw = await page.evaluate(
+            """(limit) => {
+                const items = [];
+                const cards = document.querySelectorAll('.list-rst__wrap, .js-rst-cassette-wrap');
+                for (const card of cards) {
+                    const nameEl = card.querySelector('.list-rst__rst-name-target');
+                    const scoreEl = card.querySelector('.c-rating__val, .list-rst__rating-val');
+                    const genreEl = card.querySelector('.list-rst__area-genre');
+                    const name = nameEl ? nameEl.textContent.trim() : '';
+                    if (!name) continue;
+                    items.push({
+                        name,
+                        score: scoreEl ? scoreEl.textContent.trim() : '',
+                        genre: genreEl ? genreEl.textContent.trim() : '',
+                        url: nameEl ? nameEl.href : ''
+                    });
+                    if (items.length >= limit) break;
+                }
+                return items;
+            }""",
+            max_items,
+        )
+        results.extend(raw)
+        if results:
+            console.print(f"[green]✓ 타베로그 보조 수집:[/green] {len(results)}건")
+    except Exception:
+        pass
+    finally:
+        await page.close()
+    return results
+
+
+async def collect_international_places(
+    *,
+    client: httpx.Client,
+    base_url: str,
+    trip_id: int,
+    query: str,
+    is_japan: bool = False,
+    headless: bool = False,
+) -> list[dict]:
+    """해외 여행용: 서버 Google Places API 결과를 기본으로 하고 일본일 경우 타베로그 평점을 매칭한다."""
+    g_places = fetch_google_places_via_server(client, base_url, trip_id, query)
+    console.print(f"[green]✓ 서버 Google Places 검색:[/green] {len(g_places)}건")
+
+    tabelog_map: dict[str, dict] = {}
+    if is_japan:
+        async with async_playwright() as p:
+            browser = await launch_available_browser(p, headless=headless)
+            context = await browser.new_context(viewport={"width": 1280, "height": 900}, locale="ko-KR")
+            tb_items = await scrape_tabelog_search(context, query)
+            await browser.close()
+            for tb in tb_items:
+                k = normalize_name(tb.get("name", ""))
+                if k:
+                    tabelog_map[k] = tb
+
+    candidates: list[dict] = []
+    for gp in g_places:
+        name = gp.get("name") or "이름 없음"
+        norm = normalize_name(name)
+        memo_lines = [f"[출처: Google Places] (검색어: {query})"]
+
+        if norm in tabelog_map:
+            tb = tabelog_map[norm]
+            if tb.get("score"):
+                memo_lines.append(f"🍜 타베로그 평점: {tb['score']} ({tb.get('genre') or ''})")
+
+        candidates.append(
+            {
+                "provider": "google",
+                "external_place_id": str(gp["external_place_id"])[:255],
+                "name": name[:200],
+                "address": (gp.get("address") or "")[:500] or None,
+                "latitude": gp.get("latitude"),
+                "longitude": gp.get("longitude"),
+                "category": (gp.get("category") or "관광/음식")[:100],
+                "map_url": clean_http_url(gp.get("map_url")),
+                "source_url": clean_http_url(gp.get("source_url")),
+                "memo": "\n".join(memo_lines)[:1900],
+            }
+        )
+
+    return candidates
+async def fetch_single_leg_google(
+    context,
+    origin: dict,
+    destination: dict,
+    mode: str = "transit",
+) -> dict:
+    """해외 여행용: Google Maps 웹 길찾기(walking/transit/driving) 소요 시간을 추출한다."""
+    g_mode_map = {"walk": "walking", "transit": "transit", "car": "driving"}
+    g_mode = g_mode_map.get(mode, "transit")
+
+    o_lat, o_lng = origin.get("latitude"), origin.get("longitude")
+    d_lat, d_lng = destination.get("latitude"), destination.get("longitude")
+    o_param = f"{o_lat},{o_lng}" if (o_lat is not None and o_lng is not None) else quote(origin.get("name") or "")
+    d_param = f"{d_lat},{d_lng}" if (d_lat is not None and d_lng is not None) else quote(destination.get("name") or "")
+
+    g_host = ".".join(["www", "google", "com"])
+    route_url = f"https://{g_host}/maps/dir/?api=1&origin={o_param}&destination={d_param}&travelmode={g_mode}&hl=ko"
+
+    page = await context.new_page()
+    try:
+        await page.goto(route_url, wait_until="domcontentloaded", timeout=20000)
+        try:
+            await page.wait_for_function(
+                "() => /(\\d+시간\\s*)?\\d+분/.test(document.body.innerText || '')",
+                timeout=7000,
+            )
+        except Exception:
+            await page.wait_for_timeout(2500)
+
+        extracted = await page.evaluate(
+            """() => {
+                const lines = (document.body.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+                let duration = '';
+                let distance = '';
+                for (let i = 0; i < lines.length; i++) {
+                    if (!duration && /^(\\d+시간\\s*)?\\d+분$/.test(lines[i])) {
+                        duration = lines[i];
+                        const nearby = lines.slice(Math.max(0, i - 1), i + 4).join(' ');
+                        const dm = nearby.match(/([0-9.]+\\s*(?:km|m))/);
+                        if (dm) distance = dm;
+                        break;
+                    }
+                }
+                return { duration, distance };
+            }"""
+        )
+
+        dur_text = extracted.get("duration") or "20분"
+        dur_min = parse_duration_minutes(dur_text)
+        parts = [dur_text]
+        if extracted.get("distance"):
+            parts.append(extracted["distance"])
+
+        label = MODE_LABELS.get(mode, mode)
+        return {
+            "mode": mode,
+            "duration_min": dur_min,
+            "summary": f"{label} 약 {' · '.join(parts)}",
+            "route_url": route_url,
+        }
+    except Exception:
+        label = MODE_LABELS.get(mode, mode)
+        return {
+            "mode": mode,
+            "duration_min": 20,
+            "summary": f"{label} 약 20분 (기본값 적용)",
+            "route_url": route_url,
+        }
+    finally:
+        await page.close()
+
+
+async def calculate_mixed_routes(
+    places: list[dict],
+    leg_modes: list[str],
+    is_domestic: bool = True,
+    headless: bool = True,
+) -> list[dict]:
+    """구간별로 서로 다른 교통수단(leg_modes)을 적용해 국내(네이버)/해외(구글) 경로를 계산한다."""
+    if len(places) < 2:
+        return []
+
+    legs: list[dict] = []
+    async with async_playwright() as p:
+        browser = await launch_available_browser(p, headless=headless)
+        context = await browser.new_context(viewport={"width": 1280, "height": 900}, locale="ko-KR")
+
+        for idx in range(len(places) - 1):
+            origin = places[idx]
+            dest = places[idx + 1]
+            mode = leg_modes[idx] if idx < len(leg_modes) else "transit"
+            console.print(
+                f"[dim]구간 {idx + 1} 길찾기 중: {origin['name']} → {dest['name']} ({MODE_LABELS.get(mode, mode)})...[/dim]"
+            )
+            if is_domestic:
+                leg = await fetch_single_leg_naver(context, origin, dest, mode=mode)
+            else:
+                leg = await fetch_single_leg_google(context, origin, dest, mode=mode)
+            legs.append(leg)
+
+        await browser.close()
     return legs
 
 
