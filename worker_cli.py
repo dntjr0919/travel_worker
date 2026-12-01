@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -92,13 +93,13 @@ def clean_and_import_clipboard_json(client: httpx.Client, base_url: str, trip: d
         return
 
     # 3. 미리보기 테이블 출력
-    table = Table(title=f"클립보드 일정 미리보기 ({len(items)}건)")
-    table.add_column("번호", justify="right", width=4)
-    table.add_column("날짜", width=11)
-    table.add_column("시간", width=13)
-    table.add_column("일정 제목", style="bold", width=22)
-    table.add_column("장소", width=16)
-    table.add_column("메모 요약")
+    table = Table(title=f"클립보드 일정 미리보기 ({len(items)}건)", expand=True)
+    table.add_column("No", justify="right", width=3)
+    table.add_column("날짜", width=10)
+    table.add_column("시간", width=11)
+    table.add_column("일정 제목", style="bold", ratio=2)
+    table.add_column("장소", ratio=1)
+    table.add_column("메모 요약", ratio=2)
 
     choices = []
     for idx, item in enumerate(items):
