@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
@@ -21,7 +21,7 @@ from rich.table import Table
 
 console = Console()
 
-APP_VERSION = "v0.6.1"
+APP_VERSION = "v0.7.0"
 GITHUB_REPO = "dntjr0919/travel_worker"
 DEFAULT_SERVER_URL = "https://" + ".".join(["yws123", "duckdns", "org"])
 GITHUB_RAW_HOST = ".".join(["raw", "githubusercontent", "com"])
@@ -1279,4 +1279,6 @@ if __name__ == "__main__":
         console.print(f"\n[bold red]오류 발생:[/bold red] {exc}")
         if getattr(sys, "frozen", False):
             input("\n엔터 키를 누르면 창이 닫힙니다...")
+
+
 
