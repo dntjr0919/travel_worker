@@ -10,6 +10,9 @@ from urllib.parse import quote, urlunparse, urlencode
 import httpx
 from playwright.async_api import async_playwright
 from rich.console import Console
+from rich.panel import Panel
+
+from maps_url import build_google_maps_dir_url
 
 console = Console()
 WEEKDAY_NAMES = ("월", "화", "수", "목", "금", "토", "일")
@@ -62,7 +65,7 @@ async def enrich_naver_place_detail(context, place_id: str) -> dict:
     page = await context.new_page()
     info = {"hours": "", "closed_days": "", "amenities": "", "menus": ""}
     try:
-        url = f"https://naver.com{place_id}/home"
+        url = f"https://m.place.naver.com/place/{place_id}/home"
         await page.goto(url, wait_until="domcontentloaded", timeout=15000)
         await page.wait_for_timeout(1500)
 
@@ -89,7 +92,7 @@ async def enrich_naver_place_detail(context, place_id: str) -> dict:
                 const menuItems = [];
                 for (let i = 0; i < lines.length - 1; i++) {
                     if (/^[0-9,]{4,8}원$/.test(lines[i + 1]) && lines[i].length <= 25) {
-                        menuItems.append(`${lines[i]}(${lines[i + 1]})`);
+                        menuItems.push(`${lines[i]}(${lines[i + 1]})`);
                         if (menuItems.length >= 3) break;
                     }
                 }
@@ -125,7 +128,7 @@ async def scrape_naver_mobile(context, query: str, max_items: int = 15) -> list[
                 const links = document.querySelectorAll('a[href*="/place/"], a[href*="/restaurant/"], a[href*="/cafe/"]');
                 for (const a of links) {
                     const m = a.href.match(/\\/(?:place|restaurant|cafe)\\/(\\d+)/);
-                    const id = m ? m : '';
+                    const id = m ? m[1] : '';
                     if (!id || seen.has(id)) continue;
                     const li = a.closest('li') || a.parentElement?.parentElement;
                     if (!li) continue;
@@ -141,9 +144,9 @@ async def scrape_naver_mobile(context, query: str, max_items: int = 15) -> list[
                         external_id: id,
                         name: name,
                         category: catEl ? catEl.textContent.trim() : '',
-                        rating: rMatch ? rMatch : '',
-                        reviews: rvMatch ? rvMatch : '',
-                        source_url: `https://naver.com{id}/home`
+                        rating: rMatch ? rMatch[1] : '',
+                        reviews: rvMatch ? rvMatch[1] : '',
+                        source_url: `https://m.place.naver.com/place/${id}/home`
                     });
                     if (items.length >= maxItems) break;
                 }
@@ -176,18 +179,18 @@ async def scrape_diningcode(context, query: str, max_items: int = 15) -> list[di
                     const a = el.tagName === 'A' ? el : el.querySelector('a[href*="profile.php?rid="]');
                     const href = a ? a.href : '';
                     const rm = href.match(/rid=([A-Za-z0-9]+)/);
-                    const rid = rm ? rm : '';
+                    const rid = rm ? rm[1] : '';
                     if (rid && seen.has(rid)) continue;
                     const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
                     if (!lines.length) continue;
-                    const rawName = lines.replace(/^\\d+\\.\\s*/, '').trim();
+                    const rawName = lines[0].replace(/^\\d+\\.\\s*/, '').trim();
                     if (!rawName) continue;
                     if (rid) seen.add(rid);
                     const sm = (el.innerText || '').match(/([0-9]{2}점|[0-9]\\.[0-9])/);
                     items.push({
                         external_id: rid || rawName,
                         name: rawName,
-                        score: sm ? sm : '',
+                        score: sm ? sm[1] : '',
                         tags: lines.slice(1, 4).join(', '),
                         source_url: href || 'https://diningcode.com'
                     });
@@ -326,7 +329,7 @@ async def collect_and_merge_domestic(
                 "latitude": None,
                 "longitude": None,
                 "category": n.get("category") or "식당/카페",
-                "map_url": f"https://naver.com{quote(n['name'])}",
+                "map_url": f"https://map.naver.com/p/search/{quote(n['name'])}",
                 "source_url": clean_http_url(n.get("source_url")),
                 "sources": ["네이버"],
                 "notes": ([note_str] if note_str else []) + detail_lines,
@@ -354,7 +357,7 @@ async def collect_and_merge_domestic(
                 "latitude": None,
                 "longitude": None,
                 "category": "음식점",
-                "map_url": f"https://kakao.com{quote(d['name'])}",
+                "map_url": f"https://map.kakao.com/?q={quote(d['name'])}",
                 "source_url": clean_http_url(d.get("source_url")),
                 "sources": ["다이닝코드"],
                 "notes": [dc_note],
@@ -362,7 +365,7 @@ async def collect_and_merge_domestic(
             }
 
     tokens = query.strip().split()
-    region_hint = tokens if tokens else ""
+    region_hint = tokens[0] if tokens else ""
 
     final_candidates: list[dict] = []
     for item in merged.values():
@@ -371,7 +374,7 @@ async def collect_and_merge_domestic(
                 client, base_url, trip_id, f"{region_hint} {item['name']}".strip()
             )
             if matches:
-                top = matches
+                top = matches[0]
                 item["latitude"] = top.get("latitude")
                 item["longitude"] = top.get("longitude")
                 item["address"] = item["address"] or top.get("address")
@@ -380,7 +383,7 @@ async def collect_and_merge_domestic(
                     item["map_url"] = clean_http_url(top.get("map_url"))
 
         uniq = list(dict.fromkeys(item["sources"]))
-        badge = f"🔥 복수 추천({'+'.join(uniq)})" if len(uniq) >= 2 else f"출처: {uniq}"
+        badge = f"🔥 복수 추천({'+'.join(uniq)})" if len(uniq) >= 2 else f"출처: {uniq[0]}"
         header = f"{item['closed_warning']} [{badge}] (검색어: {query})".strip()
         memo_lines = [header] + item["notes"]
 
@@ -876,16 +879,7 @@ async def fetch_single_leg_google(
     mode: str = "transit",
 ) -> dict:
     """해외 여행용: Google Maps 웹 길찾기(walking/transit/driving) 소요 시간을 추출한다."""
-    g_mode_map = {"walk": "walking", "transit": "transit", "car": "driving"}
-    g_mode = g_mode_map.get(mode, "transit")
-
-    o_lat, o_lng = origin.get("latitude"), origin.get("longitude")
-    d_lat, d_lng = destination.get("latitude"), destination.get("longitude")
-    o_param = f"{o_lat},{o_lng}" if (o_lat is not None and o_lng is not None) else quote(origin.get("name") or "")
-    d_param = f"{d_lat},{d_lng}" if (d_lat is not None and d_lng is not None) else quote(destination.get("name") or "")
-
-    g_host = ".".join(["www", "google", "com"])
-    route_url = f"https://{g_host}/maps/dir/?api=1&origin={o_param}&destination={d_param}&travelmode={g_mode}&hl=ko"
+    route_url = build_google_maps_dir_url(origin, destination, mode=mode)
 
     page = await context.new_page()
     try:
@@ -908,7 +902,7 @@ async def fetch_single_leg_google(
                         duration = lines[i];
                         const nearby = lines.slice(Math.max(0, i - 1), i + 4).join(' ');
                         const dm = nearby.match(/([0-9.]+\\s*(?:km|m))/);
-                        if (dm) distance = dm;
+                        if (dm) distance = dm[0];
                         break;
                     }
                 }

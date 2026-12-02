@@ -9,3 +9,6 @@ config.json
 *.zip
 
 .llm_browser_profile/
+
+worker_cache.db
+*_guide.html

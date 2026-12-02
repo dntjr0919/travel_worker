@@ -286,6 +286,155 @@ def auto_run_web_llm_itinerary(client: httpx.Client, base_url: str, trip: dict, 
     except Exception as exc:
         console.print(f"[red]! 웹 LLM 자동 실행 중 오류 ({exc})[/red]")
         console.print("[dim]참고: 브라우저에서 답변이 생성되었다면 직접 복사(Ctrl+C) 후 7번 메뉴로 바로 등록할 수 있습니다.[/dim]")
+def _preview_and_import_route_items(
+    client: httpx.Client,
+    base_url: str,
+    trip: dict,
+    built_items: list[dict],
+    place_seq: list[dict],
+    legs: list[dict],
+    max_end_dt: datetime | None,
+) -> None:
+    table = Table(title=f"혼합 교통수단 길찾기 반영 일정 미리보기 ({len(built_items)}건)", expand=True)
+    table.add_column("순서", justify="right", width=4)
+    table.add_column("날짜/시간", width=18)
+    table.add_column("장소명", style="bold", ratio=1)
+    table.add_column("이동 경로 및 메모 요약", ratio=3)
+
+    choices = []
+    for idx, it in enumerate(built_items):
+        item_dt_str = f"{it['date']} {it['start_time']}"
+        is_overflow = False
+        if max_end_dt:
+            try:
+                cur_item_dt = datetime.strptime(item_dt_str, "%Y-%m-%d %H:%M")
+                if cur_item_dt > max_end_dt:
+                    is_overflow = True
+            except ValueError:
+                pass
+
+        warn_tag = "⚠️ [기간초과] " if is_overflow else ""
+        leg = it.get("_leg")
+        if leg:
+            leg_summary = leg.get("summary") or ""
+            route_url = leg.get("route_url") or ""
+            if route_url:
+                cell_summary = f"{warn_tag}{leg_summary} [link={route_url}][지도 열기][/link]"
+            else:
+                cell_summary = f"{warn_tag}{leg_summary}"
+        else:
+            orig_memo = (place_seq[idx].get("memo") or "").replace("\n", " | ")[:60]
+            cell_summary = f"{warn_tag}{orig_memo or '첫 방문 장소'}"
+
+        table.add_row(str(idx + 1), f"{it['date']} {it['start_time']}~{it['end_time']}", it["title"], cell_summary)
+
+        choices.append(
+            questionary.Choice(
+                title=f"{warn_tag}[{it['date']} {it['start_time']}~{it['end_time']}] {it['title']}",
+                value=idx,
+                checked=(not is_overflow),
+            )
+        )
+
+    console.print(table)
+
+    if any(leg.get("route_url") for leg in legs):
+        console.print("\n[bold cyan]구간별 길찾기 전체 URL (복사용):[/bold cyan]")
+        for idx, leg in enumerate(legs):
+            route_url = leg.get("route_url")
+            if not route_url:
+                continue
+            o_name = leg.get("_origin_name") or (place_seq[idx]["name"] if idx < len(place_seq) else "출발")
+            d_name = leg.get("_dest_name") or (place_seq[idx + 1]["name"] if idx + 1 < len(place_seq) else "도착")
+            console.print(f"[dim]구간 {idx + 1} ({o_name} → {d_name}):[/dim]")
+            console.print(route_url, soft_wrap=True, overflow="ignore", no_wrap=True)
+
+    selected_indices = questionary.checkbox(
+        "서버에 등록할 일정을 선택하세요 (기간 초과 항목은 자동 해제됨, 스페이스바 선택 / 엔터 확정):",
+        choices=choices,
+    ).ask()
+
+    if not selected_indices:
+        console.print("[dim]등록을 취소했습니다.[/dim]")
+        return
+
+    clean_items = [{k: v for k, v in it.items() if not k.startswith("_")} for it in built_items]
+    payload_doc = {"version": 1, "items": clean_items}
+    imp_res = client.post(
+        f"{base_url}/api/trips/{trip['id']}/external-llm-itinerary/import",
+        json={
+            "raw_json": json.dumps(payload_doc, ensure_ascii=False),
+            "selected_indices": selected_indices,
+        },
+    )
+    if imp_res.status_code == 200:
+        count = imp_res.json().get("created_count", len(selected_indices))
+        console.print(
+            Panel(
+                f"[bold green]✓ 선택한 {count}개 일정이 여행 계획에 등록되었습니다![/bold green]\n"
+                f"웹 확인: {base_url}/trips/{trip['id']}",
+                title="동선 일정 등록 완료",
+            )
+        )
+    else:
+        console.print(f"[red]! 서버 등록 실패 ({imp_res.status_code}):[/red] {imp_res.text}")
+
+
+def _build_day_items_and_legs(
+    places: list[dict],
+    target_date: str,
+    start_time_str: str,
+    legs: list[dict],
+) -> tuple[list[dict], list[dict]]:
+    cur_dt = datetime.strptime(f"{target_date.strip()} {start_time_str.strip()}", "%Y-%m-%d %H:%M")
+    built_items: list[dict] = []
+    annotated_legs: list[dict] = []
+
+    for idx, place in enumerate(places):
+        cat = (place.get("category") or "").lower()
+        stay_min = 60 if any(k in cat for k in ("카페", "cafe", "디저트", "bakery")) else 90
+        end_dt = cur_dt + timedelta(minutes=stay_min)
+
+        memo_parts = []
+        leg_for_item = None
+        if idx > 0 and idx - 1 < len(legs):
+            leg = legs[idx - 1]
+            leg_for_item = leg
+            memo_parts.append(f"[이전 장소에서 이동] {leg['summary']}")
+            if leg.get("route_url"):
+                memo_parts.append(f"길찾기: {leg['route_url']}")
+
+        orig_memo = (place.get("memo") or "").strip()
+        if orig_memo:
+            memo_parts.append(orig_memo)
+
+        built_items.append(
+            {
+                "date": target_date.strip(),
+                "start_time": cur_dt.strftime("%H:%M"),
+                "end_time": end_dt.strftime("%H:%M"),
+                "title": place["name"][:120],
+                "memo": "\n".join(memo_parts)[:2000],
+                "place_name": place["name"][:200],
+                "place_url": place.get("map_url") or "",
+                "_leg": leg_for_item,
+            }
+        )
+
+        if idx < len(legs):
+            leg_copy = {
+                **legs[idx],
+                "_origin_name": places[idx]["name"],
+                "_dest_name": places[idx + 1]["name"],
+            }
+            annotated_legs.append(leg_copy)
+            move_min = legs[idx]["duration_min"]
+            rounded_move = ((move_min + 4) // 5) * 5
+            cur_dt = end_dt + timedelta(minutes=max(5, rounded_move))
+
+    return built_items, annotated_legs
+
+
 def build_route_itinerary_from_candidates(
     client: httpx.Client,
     base_url: str,
@@ -305,6 +454,98 @@ def build_route_itinerary_from_candidates(
     is_domestic = (trip.get("timezone") or "Asia/Seoul") == "Asia/Seoul"
     engine_label = "네이버지도 (국내)" if is_domestic else "Google Maps (해외)"
     console.print(f"[dim]감지된 길찾기 엔진: {engine_label}[/dim]")
+
+    plan_mode = questionary.select(
+        "동선 생성 방식을 선택하세요:",
+        choices=[
+            questionary.Choice("✨ 권역별 자동 일자 배정 + 숙소 거점 최적 동선 추천 (TSP)", value="auto"),
+            questionary.Choice("🗺️ 수동으로 방문 순서 직접 선택", value="manual"),
+        ],
+    ).ask()
+    if not plan_mode:
+        return
+
+    optimizer = load_route_optimizer_module()
+
+    if plan_mode == "auto":
+        anchor_choices = [questionary.Choice("거점 숙소 없음 (첫 장소 기준)", value=None)] + [
+            questionary.Choice(
+                title=f"{c['name']} ({c.get('category') or '기타'})",
+                value=c,
+            )
+            for c in candidates
+        ]
+        anchor = questionary.select("출발/복귀 거점(숙소)을 선택하세요:", choices=anchor_choices).ask()
+        non_anchor = [c for c in candidates if not anchor or c["id"] != anchor["id"]]
+        if not non_anchor:
+            console.print("[yellow]거점 외 방문할 장소 후보가 없습니다.[/yellow]")
+            return
+
+        default_days = 1
+        try:
+            s_d = datetime.strptime(str(trip.get("start_date") or "")[:10], "%Y-%m-%d")
+            e_d = datetime.strptime(str(trip.get("end_date") or "")[:10], "%Y-%m-%d")
+            default_days = max(1, (e_d - s_d).days + 1)
+        except ValueError:
+            pass
+
+        days_str = questionary.text("분할할 여행 일수(N일):", default=str(default_days)).ask()
+        num_days = max(1, int(days_str or default_days)) if str(days_str or "").isdigit() else default_days
+        base_date_str = questionary.text("1일차 시작 날짜 (YYYY-MM-DD):", default=str(trip.get("start_date") or "")).ask()
+        start_time_str = questionary.text("매일 첫 장소 출발 시각 (HH:MM):", default="10:00").ask()
+        mode_choice = questionary.select(
+            "기본 이동 수단:",
+            choices=[
+                questionary.Choice("🚌 대중교통", value="transit"),
+                questionary.Choice("🚶 도보", value="walk"),
+                questionary.Choice("🚗 자동차", value="car"),
+            ],
+        ).ask()
+        if not base_date_str or not start_time_str or not mode_choice:
+            return
+        headless = questionary.confirm("길찾기 브라우저 창을 숨기고(Headless) 실행할까요?", default=True).ask()
+
+        clustered = optimizer.cluster_places_by_region(non_anchor, num_days=num_days)
+        try:
+            base_dt = datetime.strptime(base_date_str.strip()[:10], "%Y-%m-%d")
+        except ValueError:
+            console.print("[red]! 날짜 형식이 올바르지 않습니다.[/red]")
+            return
+
+        all_items: list[dict] = []
+        all_places: list[dict] = []
+        all_legs: list[dict] = []
+        for day_idx, day_places in enumerate(clustered["days"]):
+            if not day_places:
+                continue
+            ordered = optimizer.optimize_day_route_2opt(day_places, anchor=anchor)
+            seq = ([anchor] + ordered) if anchor else ordered
+            day_date_str = (base_dt + timedelta(days=day_idx)).strftime("%Y-%m-%d")
+            legs = asyncio.run(
+                optimizer.resolve_legs_with_cache(
+                    seq,
+                    leg_modes=mode_choice,
+                    is_domestic=is_domestic,
+                    headless=bool(headless),
+                )
+            )
+            day_items, day_legs = _build_day_items_and_legs(seq, day_date_str, start_time_str, legs)
+            all_items.extend(day_items)
+            all_places.extend(seq)
+            all_legs.extend(day_legs)
+
+        if not all_items:
+            console.print("[yellow]생성된 일정이 없습니다.[/yellow]")
+            return
+
+        max_end_str = f"{str(trip.get('end_date') or base_date_str)[:10]} 23:59"
+        try:
+            max_end_dt = datetime.strptime(max_end_str, "%Y-%m-%d %H:%M")
+        except ValueError:
+            max_end_dt = None
+
+        _preview_and_import_route_items(client, base_url, trip, all_items, all_places, all_legs, max_end_dt)
+        return
 
     selected_places: list[dict] = []
     remaining = list(candidates)
@@ -372,7 +613,7 @@ def build_route_itinerary_from_candidates(
     headless = questionary.confirm("길찾기 브라우저 창을 숨기고(Headless) 실행할까요?", default=True).ask()
 
     legs = asyncio.run(
-        scrapers_mod.calculate_mixed_routes(
+        optimizer.resolve_legs_with_cache(
             selected_places,
             leg_modes=leg_modes,
             is_domestic=is_domestic,
@@ -381,44 +622,12 @@ def build_route_itinerary_from_candidates(
     )
 
     try:
-        cur_dt = datetime.strptime(f"{target_date.strip()} {start_time_str.strip()}", "%Y-%m-%d %H:%M")
+        built_items, annotated_legs = _build_day_items_and_legs(
+            selected_places, target_date, start_time_str, legs
+        )
     except ValueError:
         console.print("[red]! 날짜 또는 시각 형식이 올바르지 않습니다.[/red]")
         return
-
-    built_items: list[dict] = []
-    for idx, place in enumerate(selected_places):
-        cat = (place.get("category") or "").lower()
-        stay_min = 60 if any(k in cat for k in ("카페", "cafe", "디저트", "bakery")) else 90
-        end_dt = cur_dt + timedelta(minutes=stay_min)
-
-        memo_parts = []
-        if idx > 0 and idx - 1 < len(legs):
-            leg = legs[idx - 1]
-            memo_parts.append(f"[이전 장소에서 이동] {leg['summary']}")
-            if leg.get("route_url"):
-                memo_parts.append(f"길찾기: {leg['route_url']}")
-
-        orig_memo = (place.get("memo") or "").strip()
-        if orig_memo:
-            memo_parts.append(orig_memo)
-
-        built_items.append(
-            {
-                "date": target_date.strip(),
-                "start_time": cur_dt.strftime("%H:%M"),
-                "end_time": end_dt.strftime("%H:%M"),
-                "title": place["name"][:120],
-                "memo": "\n".join(memo_parts)[:2000],
-                "place_name": place["name"][:200],
-                "place_url": place.get("map_url") or "",
-            }
-        )
-
-        if idx < len(legs):
-            move_min = legs[idx]["duration_min"]
-            rounded_move = ((move_min + 4) // 5) * 5
-            cur_dt = end_dt + timedelta(minutes=max(5, rounded_move))
 
     max_end_str = f"{str(trip.get('end_date') or target_date)[:10]} 23:59"
     try:
@@ -426,68 +635,9 @@ def build_route_itinerary_from_candidates(
     except ValueError:
         max_end_dt = None
 
-    table = Table(title=f"혼합 교통수단 길찾기 반영 일정 미리보기 ({len(built_items)}건)", expand=True)
-    table.add_column("순서", justify="right", width=4)
-    table.add_column("날짜/시간", width=18)
-    table.add_column("장소명", style="bold", ratio=1)
-    table.add_column("이동 경로 및 메모 요약", ratio=3)
-
-    choices = []
-    for idx, it in enumerate(built_items):
-        item_dt_str = f"{it['date']} {it['start_time']}"
-        is_overflow = False
-        if max_end_dt:
-            try:
-                cur_item_dt = datetime.strptime(item_dt_str, "%Y-%m-%d %H:%M")
-                if idx > 0 and it["start_time"] < built_items[0]["start_time"]:
-                    is_overflow = True
-                elif cur_item_dt > max_end_dt:
-                    is_overflow = True
-            except ValueError:
-                pass
-
-        warn_tag = "⚠️ [기간초과] " if is_overflow else ""
-        first_line = warn_tag + (it["memo"] or "").replace("\n", " | ")[:80]
-        table.add_row(str(idx + 1), f"{it['date']} {it['start_time']}~{it['end_time']}", it["title"], first_line)
-
-        choices.append(
-            questionary.Choice(
-                title=f"{warn_tag}[{it['start_time']}~{it['end_time']}] {it['title']}",
-                value=idx,
-                checked=(not is_overflow),
-            )
-        )
-
-    console.print(table)
-
-    selected_indices = questionary.checkbox(
-        "서버에 등록할 일정을 선택하세요 (기간 초과 항목은 자동 해제됨, 스페이스바 선택 / 엔터 확정):",
-        choices=choices,
-    ).ask()
-
-    if not selected_indices:
-        console.print("[dim]등록을 취소했습니다.[/dim]")
-        return
-
-    payload_doc = {"version": 1, "items": built_items}
-    imp_res = client.post(
-        f"{base_url}/api/trips/{trip['id']}/external-llm-itinerary/import",
-        json={
-            "raw_json": json.dumps(payload_doc, ensure_ascii=False),
-            "selected_indices": selected_indices,
-        },
+    _preview_and_import_route_items(
+        client, base_url, trip, built_items, selected_places, annotated_legs, max_end_dt
     )
-    if imp_res.status_code == 200:
-        count = imp_res.json().get("created_count", len(selected_indices))
-        console.print(
-            Panel(
-                f"[bold green]✓ 선택한 {count}개 일정이 여행 계획에 등록되었습니다![/bold green]\n"
-                f"웹 확인: {base_url}/trips/{trip['id']}",
-                title="동선 일정 등록 완료",
-            )
-        )
-    else:
-        console.print(f"[red]! 서버 등록 실패 ({imp_res.status_code}):[/red] {imp_res.text}")
 def load_config() -> dict:
     defaults = {
         "base_url": DEFAULT_SERVER_URL,
@@ -497,7 +647,7 @@ def load_config() -> dict:
     if CONFIG_PATH.exists():
         try:
             saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if not saved.get("scraper_raw_url") or "://githubusercontent.com" not in saved["scraper_raw_url"]:
+            if not saved.get("scraper_raw_url") or GITHUB_RAW_HOST not in saved["scraper_raw_url"]:
                 saved["scraper_raw_url"] = DEFAULT_SCRAPER_RAW_URL
             if not saved.get("base_url") or saved["base_url"].rstrip("/") == "https://duckdns.org":
                 saved["base_url"] = DEFAULT_SERVER_URL
@@ -589,14 +739,26 @@ def update_scrapers_if_configured(cfg: dict) -> None:
     raw_url = (cfg.get("scraper_raw_url") or DEFAULT_SCRAPER_RAW_URL).strip()
     if not raw_url:
         return
+    base_raw_url = raw_url.rsplit("/", 1)[0]
+    patch_targets = [
+        ("scrapers.py", raw_url, "def collect_and_merge_domestic"),
+        ("maps_url.py", f"{base_raw_url}/maps_url.py", "def build_google_maps_dir_url"),
+        ("local_cache.py", f"{base_raw_url}/local_cache.py", "def init_db"),
+        ("link_importer.py", f"{base_raw_url}/link_importer.py", "def extract_place_names_from_media_text"),
+        ("voucher_parser.py", f"{base_raw_url}/voucher_parser.py", "def parse_voucher_text"),
+        ("route_optimizer.py", f"{base_raw_url}/route_optimizer.py", "def optimize_day_route_2opt"),
+        ("preflight_checker.py", f"{base_raw_url}/preflight_checker.py", "def run_preflight_check"),
+        ("guide_exporter.py", f"{base_raw_url}/guide_exporter.py", "def build_offline_guide_html"),
+    ]
     try:
         with make_http_client(timeout=4.0) as client:
-            res = client.get(raw_url)
-            if res.status_code == 200 and "def collect_and_merge_domestic" in res.text:
-                local_file = BASE_DIR / "scrapers.py"
-                if not local_file.exists() or local_file.read_text(encoding="utf-8") != res.text:
-                    local_file.write_text(res.text, encoding="utf-8")
-                    console.print("[green]✓ 최신 scrapers.py 자동 패치 완료![/green]")
+            for filename, target_url, marker in patch_targets:
+                res = client.get(target_url)
+                if res.status_code == 200 and marker in res.text:
+                    local_file = BASE_DIR / filename
+                    if not local_file.exists() or local_file.read_text(encoding="utf-8") != res.text:
+                        local_file.write_text(res.text, encoding="utf-8")
+                        console.print(f"[green]✓ 최신 {filename} 자동 패치 완료![/green]")
     except Exception:
         pass
 
@@ -736,6 +898,206 @@ def load_scrapers_module():
     return scrapers
 
 
+def load_link_importer_module():
+    import link_importer
+    importlib.reload(link_importer)
+    return link_importer
+
+
+def load_voucher_parser_module():
+    import voucher_parser
+    importlib.reload(voucher_parser)
+    return voucher_parser
+
+
+def load_route_optimizer_module():
+    import route_optimizer
+    importlib.reload(route_optimizer)
+    return route_optimizer
+
+
+def load_preflight_checker_module():
+    import preflight_checker
+    importlib.reload(preflight_checker)
+    return preflight_checker
+
+
+def load_guide_exporter_module():
+    import guide_exporter
+    importlib.reload(guide_exporter)
+    return guide_exporter
+
+
+def import_from_map_list_or_media(client: httpx.Client, base_url: str, trip: dict) -> None:
+    importer = load_link_importer_module()
+    mode = questionary.select(
+        "가져올 외부 링크 유형을 선택하세요:",
+        choices=[
+            questionary.Choice("🗺️ Google Maps 공유 리스트 / 네이버지도 즐겨찾기 URL", value="map_list"),
+            questionary.Choice("🎬 유튜브 여행 영상 / 블로그 URL (여러 개 입력 가능)", value="media"),
+        ],
+    ).ask()
+    if not mode:
+        return
+
+    if mode == "map_list":
+        list_url = questionary.text("공유 리스트 또는 즐겨찾기 폴더 URL을 입력하세요:").ask()
+        if not list_url or not list_url.strip():
+            return
+        headless = questionary.confirm("브라우저 창을 숨기고(Headless) 실행할까요?", default=False).ask()
+        console.print("[cyan]▶ 지도 즐겨찾기 리스트 수집 중...[/cyan]")
+        candidates = asyncio.run(
+            importer.scrape_map_list_places(list_url.strip(), headless=bool(headless))
+        )
+        preview_and_upload(client, base_url, trip, candidates)
+        return
+
+    raw_urls = questionary.text(
+        "유튜브 또는 블로그 URL을 쉼표(,)나 줄바꿈으로 구분해 입력하세요:"
+    ).ask()
+    if not raw_urls or not raw_urls.strip():
+        return
+    urls = [u.strip() for u in re.split(r"[\s,]+", raw_urls.strip()) if u.strip()]
+    is_domestic = (trip.get("timezone") or "Asia/Seoul") == "Asia/Seoul"
+    scope = "domestic" if is_domestic else "international"
+    region_hint = questionary.text(
+        "좌표 매칭 정확도를 높일 지역명 힌트 (예: 오사카, 성수동, 없으면 엔터):",
+        default=str(trip.get("destination") or ""),
+    ).ask() or ""
+    headless = questionary.confirm("브라우저 폴백 시 창을 숨기고(Headless) 실행할까요?", default=True).ask()
+    console.print(f"[cyan]▶ {len(urls)}개 링크에서 장소 후보 추출 및 좌표 매칭 중...[/cyan]")
+    candidates = asyncio.run(
+        importer.import_places_from_media_urls(
+            urls,
+            client=client,
+            base_url=base_url,
+            trip_id=trip["id"],
+            scope=scope,
+            region_hint=region_hint.strip(),
+            headless=bool(headless),
+        )
+    )
+    preview_and_upload(client, base_url, trip, candidates)
+
+
+def import_from_voucher_file(client: httpx.Client, base_url: str, trip: dict) -> None:
+    parser = load_voucher_parser_module()
+    raw_path = questionary.text("로컬 예약 바우처 파일 경로 (.pdf / .txt)를 입력하세요:").ask()
+    if not raw_path or not raw_path.strip():
+        return
+    cleaned_path = raw_path.strip().strip('"').strip("'")
+    try:
+        parsed = parser.parse_voucher_file(cleaned_path)
+    except Exception as exc:
+        console.print(f"[red]! 바우처 파싱 실패:[/red] {exc}")
+        return
+
+    console.print(
+        Panel(
+            f"유형: [bold]{parsed['voucher_type']}[/bold]\n"
+            f"고정 일정 추출: [bold]{len(parsed['itinerary_items'])}건[/bold]\n"
+            f"숙소 거점 후보: [bold]{parsed['place_candidate']['name'] if parsed.get('place_candidate') else '없음'}[/bold]",
+            title="바우처 파싱 결과",
+        )
+    )
+
+    candidate = parsed.get("place_candidate")
+    if candidate and questionary.confirm("숙소 거점 후보를 [장소 후보 보관함]에 등록할까요?", default=True).ask():
+        payload = {k: v for k, v in candidate.items() if k != "is_base_accommodation"}
+        res = client.post(f"{base_url}/api/trips/{trip['id']}/place-candidates", json=payload)
+        if res.status_code == 201:
+            console.print(f"[green]✓ 숙소 거점 후보 '{candidate['name']}' 등록 완료![/green]")
+        elif res.status_code == 409:
+            console.print(f"[yellow]! 이미 등록된 숙소 후보입니다: {candidate['name']}[/yellow]")
+        else:
+            console.print(f"[red]! 숙소 후보 등록 실패 ({res.status_code}):[/red] {res.text}")
+
+    items = parsed.get("itinerary_items") or []
+    if items and questionary.confirm(f"추출된 고정 일정 {len(items)}건을 여행 일정에 바로 등록할까요?", default=True).ask():
+        res = client.post(
+            f"{base_url}/api/trips/{trip['id']}/external-llm-itinerary/import",
+            json={
+                "raw_json": json.dumps({"version": 1, "items": items}, ensure_ascii=False),
+                "selected_indices": list(range(len(items))),
+            },
+        )
+        if res.status_code == 200:
+            console.print(f"[green]✓ 고정 일정 {res.json().get('created_count', len(items))}건 등록 완료![/green]")
+        else:
+            console.print(f"[red]! 고정 일정 등록 실패 ({res.status_code}):[/red] {res.text}")
+
+
+def run_preflight_check_cli(client: httpx.Client, base_url: str, trip: dict) -> None:
+    checker = load_preflight_checker_module()
+    items = checker.fetch_trip_itinerary(client, base_url, trip["id"])
+    if not items:
+        console.print("[yellow]검증할 등록 일정이 없습니다.[/yellow]")
+        return
+
+    cand_res = client.get(f"{base_url}/api/trips/{trip['id']}/place-candidates")
+    candidates = cand_res.json() if cand_res.status_code == 200 else []
+    headless = questionary.confirm("영업시간 스크래핑 시 브라우저 창을 숨기고(Headless) 실행할까요?", default=True).ask()
+
+    console.print(f"[cyan]▶ 전체 {len(items)}개 일정에 대한 출발 전 정밀 검증 시작...[/cyan]")
+    report = asyncio.run(
+        checker.run_preflight_check(
+            items,
+            candidates=candidates,
+            headless=bool(headless),
+        )
+    )
+
+    table = Table(
+        title=f"출발 전 일정 검증 리포트 (전체 {report['total_checked']}건 | 경고 {report['warning_count']}건)",
+        expand=True,
+    )
+    table.add_column("날짜/시간", width=18)
+    table.add_column("일정명", style="bold", ratio=1)
+    table.add_column("검증 결과", ratio=2)
+
+    updates: list[dict] = []
+    for entry in report["entries"]:
+        it = entry["item"]
+        conflicts = entry["conflicts"]
+        dt_label = f"{it.get('date', '')} {it.get('start_time', '')}~{it.get('end_time', '')}"
+        if not conflicts:
+            table.add_row(dt_label, str(it.get("title") or ""), "[green]✓ 이상 없음[/green]")
+        else:
+            msg = "\n".join(f"{c['tag']} {c['message']}" for c in conflicts)
+            table.add_row(dt_label, str(it.get("title") or ""), f"[yellow]{msg}[/yellow]")
+            if it.get("id"):
+                warn_memo = "\n".join(f"{c['tag']} {c['message']}" for c in conflicts)
+                merged_memo = f"{(it.get('memo') or '').strip()}\n{warn_memo}".strip()[:2000]
+                updates.append({"id": it["id"], "memo": merged_memo})
+
+    console.print(table)
+
+    if updates and questionary.confirm("경고 항목의 메모를 서버 일정에 반영(업데이트)할까요?", default=False).ask():
+        res = checker.apply_warning_updates(client, base_url, trip["id"], updates)
+        console.print(
+            f"[green]✓ 반영 완료: {res['updated']}건[/green] | [yellow]미지원/실패: {res['failed']}건[/yellow]"
+        )
+
+
+def export_offline_guide_cli(client: httpx.Client, base_url: str, trip: dict) -> None:
+    checker = load_preflight_checker_module()
+    exporter = load_guide_exporter_module()
+
+    items = checker.fetch_trip_itinerary(client, base_url, trip["id"])
+    cand_res = client.get(f"{base_url}/api/trips/{trip['id']}/place-candidates")
+    candidates = cand_res.json() if cand_res.status_code == 200 else []
+
+    out_path = exporter.export_offline_guide(trip, items, candidates=candidates, output_dir=BASE_DIR)
+    console.print(
+        Panel(
+            f"[bold green]✓ 오프라인 비상 가이드북 생성 완료![/bold green]\n"
+            f"파일 위치: {out_path}\n"
+            "브라우저로 열어 바로 인쇄(Ctrl+P)하면 PDF로도 저장할 수 있습니다.",
+            title="가이드북 내보내기 완료",
+        )
+    )
+
+
 def main() -> None:
     console.print(Panel.fit(f"[bold teal]Travel Planner 수집 워커 ({APP_VERSION})[/bold teal]"))
     cfg = load_config()
@@ -758,16 +1120,20 @@ def main() -> None:
                 "5. 🤖 원클릭 AI 일정 자동 생성 (Claude·Gemini·ChatGPT·Perplexity·Grok·Custom)",
                 "6. 저장된 후보들로 외부 LLM 프롬프트만 클립보드 복사",
                 "7. 클립보드 외부 LLM JSON 정화 및 서버 일정 바로 등록",
-                "8. 계정 변경 / 로그아웃",
-                "9. 종료",
+                "8. 🗺️ 지도 즐겨찾기 리스트 / 유튜브·블로그 URL 일괄 수집",
+                "9. 🎫 예약 바우처(PDF/텍스트) 파싱 및 숙소 거점·고정 일정 등록",
+                "10. 🔍 출발 전 일정 정밀 검증 (영업시간·휴무일·브레이크타임)",
+                "11. 📖 오프라인 비상 가이드북 HTML 내보내기 (택시 카드·예약번호 포함)",
+                "12. 계정 변경 / 로그아웃",
+                "13. 종료",
             ],
         ).ask()
 
-        if not action or action.startswith("9"):
+        if not action or action.startswith("13."):
             console.print("[dim]워커를 종료합니다.[/dim]")
             break
 
-        if action.startswith("8"):
+        if action.startswith("12."):
             cfg["session_cookie"] = ""
             save_config(cfg)
             client, user = create_authenticated_client(cfg)
@@ -778,21 +1144,37 @@ def main() -> None:
         if not trip:
             continue
 
-        if action.startswith("6"):
+        if action.startswith("6."):
             generate_and_copy_llm_prompt(client, base_url, trip)
             continue
 
-        if action.startswith("7"):
+        if action.startswith("7."):
             clean_and_import_clipboard_json(client, base_url, trip)
+            continue
+
+        if action.startswith("8."):
+            import_from_map_list_or_media(client, base_url, trip)
+            continue
+
+        if action.startswith("9."):
+            import_from_voucher_file(client, base_url, trip)
+            continue
+
+        if action.startswith("10."):
+            run_preflight_check_cli(client, base_url, trip)
+            continue
+
+        if action.startswith("11."):
+            export_offline_guide_cli(client, base_url, trip)
             continue
 
         scrapers_mod = load_scrapers_module()
 
-        if action.startswith("4"):
+        if action.startswith("4."):
             build_route_itinerary_from_candidates(client, base_url, trip, scrapers_mod)
             continue
 
-        if action.startswith("5"):
+        if action.startswith("5."):
             auto_run_web_llm_itinerary(client, base_url, trip, scrapers_mod)
             continue
 
@@ -801,7 +1183,7 @@ def main() -> None:
         trip_dates = (trip.get("start_date"), trip.get("end_date"))
         headless = questionary.confirm("브라우저 창을 숨기고(Headless) 실행할까요?", default=False).ask()
 
-        if action.startswith("3"):
+        if action.startswith("3."):
             region = questionary.text("분석할 지역명 (예: 불당동, 성성동, 성수동):", default=default_region).ask()
             theme = questionary.text("검색 테마 (예: 데이트 맛집, 디저트 카페, 분위기 술집):", default="데이트 맛집").ask()
             if region:

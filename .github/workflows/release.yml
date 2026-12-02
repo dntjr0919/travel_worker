@@ -38,6 +38,13 @@ jobs:
           $env:PLAYWRIGHT_BROWSERS_PATH = "0"
           pyinstaller --noconfirm --onedir --console --name travel_worker `
             --exclude-module scrapers `
+            --exclude-module maps_url `
+            --exclude-module local_cache `
+            --exclude-module link_importer `
+            --exclude-module voucher_parser `
+            --exclude-module route_optimizer `
+            --exclude-module preflight_checker `
+            --exclude-module guide_exporter `
             --exclude-module tkinter `
             --exclude-module unittest `
             --exclude-module pydoc `
@@ -45,6 +52,13 @@ jobs:
             --hidden-import playwright.async_api `
             worker_cli.py
           Copy-Item .\scrapers.py .\dist\travel_worker\scrapers.py
+          Copy-Item .\maps_url.py .\dist\travel_worker\maps_url.py
+          Copy-Item .\local_cache.py .\dist\travel_worker\local_cache.py
+          Copy-Item .\link_importer.py .\dist\travel_worker\link_importer.py
+          Copy-Item .\voucher_parser.py .\dist\travel_worker\voucher_parser.py
+          Copy-Item .\route_optimizer.py .\dist\travel_worker\route_optimizer.py
+          Copy-Item .\preflight_checker.py .\dist\travel_worker\preflight_checker.py
+          Copy-Item .\guide_exporter.py .\dist\travel_worker\guide_exporter.py
 
       - name: Compress dist folder to ZIP
         shell: pwsh
